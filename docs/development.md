@@ -148,6 +148,8 @@ On Linux the settings are in `~/.local/share/gentle-shell-gpui/`; on Windows (Po
 
 What stays shared: agent tabs run your real Gentle Shell, so sessions, memories and sign-ins are the real ones, and an agent edits the folder you open (hence the empty `mktemp -d` folder above). The toolchain the app installs (Maestro, Java, music, the diagram renderer) isn't in the new folder; link it if a test needs it: `ln -s "$HOME/Library/Application Support/gentle-shell-gpui/toolchain" "$sandbox/toolchain"`.
 
+Local agent tabs run in this machine's `gentle-shell-server`, the one beside the app's program (`target/<profile>/gentle-shell-server`: build it too, `cargo build -p gentle-shell-gpui -p gentle-shell-server`), else one on the PATH; with neither, they run inside the app as before. An isolated app gets a server of its own, with its state in `<data dir>/server`, so it never meets your installed app's server or its agents. That server outlives the app: stop it with `GENTLE_SHELL_SERVER_DIR="$sandbox/server" ./target/release/gentle-shell-server stop` before deleting the folder.
+
 ### The headless server (`gentle-shell-server`)
 
 `crates/server` builds `target/<profile>/gentle-shell-server`. Its state (socket, log) goes to `$GENTLE_SHELL_SERVER_DIR` when set, so a test server never meets your real one:
