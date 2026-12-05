@@ -5,7 +5,7 @@
 use serde_json::{Map, Value};
 
 use super::finite;
-use super::time::{DAY, HOUR, MINUTE, WEEK, local_day, parse_iso_ms};
+use super::time::{DAY, HOUR, MINUTE, WEEK, clock, local_day, parse_iso_ms};
 
 pub const CODEX_PROVIDER: &str = "openai-codex";
 pub const OPENAI_PROVIDER: &str = "openai";
@@ -185,19 +185,7 @@ pub fn reset_clock_label(reset_at: Option<i64>, now: i64, offset_secs: i64) -> S
     let Some(reset_at) = reset_at.filter(|at| *at > now) else {
         return String::new();
     };
-    let local_secs = |ms: i64| ms.div_euclid(1000) + offset_secs;
-    let clock = |ms: i64| {
-        let time_of_day = local_secs(ms).rem_euclid(DAY);
-        let (mut hour, minute) = (time_of_day / HOUR, (time_of_day % HOUR) / MINUTE);
-        let meridiem = if hour >= 12 { "p.m." } else { "a.m." };
-        if hour >= 12 {
-            hour -= 12;
-        }
-        if hour == 0 {
-            hour = 12;
-        }
-        format!("{hour}:{minute:02} {meridiem}")
-    };
+    let clock = |ms: i64| clock(ms, offset_secs);
     if local_day(reset_at, offset_secs) == local_day(now, offset_secs) {
         format!("resets at {}", clock(reset_at))
     } else {
