@@ -628,3 +628,53 @@ fn a_local_client_chooses_how_an_agent_starts_and_restarts_it_under_the_same_id(
     let saved = std::fs::read_to_string(scratch.0.join("state").join("sessions.json")).unwrap();
     assert!(saved.contains("GREETING"), "{saved}");
 }
+
+#[test]
+fn a_bridge_ends_when_its_client_goes_while_attached_to_a_quiet_agent() {
+    let scratch = Scratch::new("bridge");
+    let project = scratch.project().join("project");
+    let first = scratch.client();
+    first
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let session = next(&first, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A Desktop that crashed: its bridge's input ends while it follows an
+    // agent that says nothing more.
+    let mut bridge = scratch
+        .command("stdio")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::{BufRead as _, Write as _};
+        let mut input = bridge.stdin.take().unwrap();
+        let mut output = std::io::BufReader::new(bridge.stdout.take().unwrap());
+        writeln!(input, "{}", plain::hello()).unwrap();
+        writeln!(input, "{}", relay::attach(&session)).unwrap();
+        let mut line = String::new();
+        while !line.contains("\"snapshot\"") {
+            line.clear();
+            assert!(output.read_line(&mut line).unwrap() > 0, "no snapshot");
+        }
+        drop(input);
+        // Read on, so the bridge never waits on a full pipe.
+        std::thread::spawn(move || while output.read_line(&mut line).is_ok_and(|n| n > 0) {});
+    }
+    let mut ended = None;
+    for _ in 0..100 {
+        ended = bridge.try_wait().unwrap();
+        if ended.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if ended.is_none() {
+        let _ = bridge.kill();
+    }
+    assert!(ended.is_some(), "the bridge outlived its client");
+}

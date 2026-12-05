@@ -287,11 +287,15 @@ struct Attachment {
     pending: Pending,
     gate: Gate,
     process: Weak<PiProcess>,
+    /// Its forwarder's records: closed when it ends, so a forwarder waiting
+    /// on a quiet agent stops now and lets go of the client's connection.
+    records: async_channel::Receiver<Value>,
 }
 
 impl Drop for Attachment {
     fn drop(&mut self) {
         self.gate.close();
+        self.records.close();
     }
 }
 
@@ -1100,7 +1104,7 @@ impl Server {
             session: session.clone(),
             tag: serial,
             connection: client.connection.clone(),
-            records,
+            records: records.clone(),
             pending: pending.clone(),
             gate: gate.clone(),
             process: Arc::downgrade(&process),
@@ -1111,6 +1115,7 @@ impl Server {
             pending,
             gate,
             process: Arc::downgrade(&process),
+            records,
         });
         drop(state);
         let server = self.clone();
