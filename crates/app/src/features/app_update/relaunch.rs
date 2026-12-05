@@ -65,9 +65,11 @@ pub(super) fn spawn_relaunch(target: &Path) -> io::Result<()> {
         .map(drop)
 }
 
-/// The previous exe a Windows update left behind.
+/// The previous exe a Windows update left behind, and the server's beside
+/// it (once that server stopped: one still running keeps its file).
 pub(super) fn remove_leftovers() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = fs::remove_file(old_exe(&exe));
+        let _ = fs::remove_file(old_exe(&super::install::server_beside(&exe)));
     }
 }

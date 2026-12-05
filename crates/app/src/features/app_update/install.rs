@@ -167,6 +167,33 @@ pub(super) fn replace_running_exe(target: &Path, new: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The `gentle-shell-server` the installers put beside the app's `exe`.
+pub(super) fn server_beside(exe: &Path) -> PathBuf {
+    exe.with_file_name(if cfg!(windows) {
+        "gentle-shell-server.exe"
+    } else {
+        "gentle-shell-server"
+    })
+}
+
+/// Windows and Linux: the server that came with the update replaces the
+/// one beside `exe` (macOS's is inside the bundle, swapped whole). An
+/// archive without one leaves it as it is.
+fn replace_server(exe: &Path, payload: &Path) -> io::Result<()> {
+    let (new, installed) = (server_beside(payload), server_beside(exe));
+    if !new.is_file() {
+        return Ok(());
+    }
+    if !installed.exists() {
+        return fs::copy(&new, &installed).map(drop);
+    }
+    if cfg!(windows) {
+        replace_running_exe(&installed, &new)
+    } else {
+        replace_file(&installed, &new)
+    }
+}
+
 fn replace(target: &Target, payload: &Path) -> Result<(), Problem> {
     let dir = target
         .path()
@@ -198,11 +225,19 @@ fn replace(target: &Target, payload: &Path) -> Result<(), Problem> {
                 .status();
             Ok(())
         }
-        Target::Exe(exe) if cfg!(windows) => {
-            replace_running_exe(exe, payload).map_err(|e| denied(e, "Couldn't replace the app"))
-        }
         Target::Exe(exe) => {
-            replace_file(exe, payload).map_err(|e| denied(e, "Couldn't replace the app"))
+            let replaced = if cfg!(windows) {
+                replace_running_exe(exe, payload)
+            } else {
+                replace_file(exe, payload)
+            };
+            replaced.map_err(|e| denied(e, "Couldn't replace the app"))?;
+            // The app is updated either way: an older server is replaced
+            // when it connects (`pi_rpc::remote::local`), from this file.
+            if let Err(error) = replace_server(exe, payload) {
+                eprintln!("the update kept the previous gentle-shell-server: {error}");
+            }
+            Ok(())
         }
     }
 }
@@ -331,6 +366,26 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_update_brings_the_server_beside_the_app() {
+        let installed = temp_dir("server-installed");
+        let payload = temp_dir("server-payload");
+        let exe = installed.join(BINARY);
+        fs::write(&exe, "old app").unwrap();
+        fs::write(server_beside(&exe), "old server").unwrap();
+        let new = payload.join(BINARY);
+        fs::write(&new, "new app").unwrap();
+        fs::write(server_beside(&new), "new server").unwrap();
+        replace(&Target::Exe(exe.clone()), &new).unwrap();
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new app");
+        assert_eq!(
+            fs::read_to_string(server_beside(&exe)).unwrap(),
+            "new server"
+        );
+        fs::remove_dir_all(&installed).unwrap();
+        fs::remove_dir_all(&payload).unwrap();
     }
 
     #[test]

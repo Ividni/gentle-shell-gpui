@@ -2,6 +2,7 @@
 ; installs into %LOCALAPPDATA%\Programs\Gentle Shell, so the in-app updater can
 ; replace the exe there. Built by the Release workflow:
 ;   ISCC /DAppVersion=<version> /DSourceExe=<path to gentle-shell-gpui.exe>
+;        /DServerExe=<path to gentle-shell-server.exe>
 ;        /DOutputDir=<dir> /DIconFile=<path to icon.ico> installer.iss
 ; Output: gentle-shell-gpui-<version>-windows-x86_64-setup.exe
 
@@ -44,6 +45,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
+; The server this machine's agents run in, so they outlive the app. One
+; still running is stopped first (a running exe can't be overwritten); its
+; sessions come back when the app starts it again.
+Source: "{#ServerExe}"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: StopServer
 ; `gsd`: open Gentle Shell from any terminal folder (see crates/app/src/platform/gsd.rs).
 Source: "gsd.cmd"; DestDir: "{app}\bin"; Flags: ignoreversion
 
@@ -57,12 +62,26 @@ Filename: "{app}\gentle-shell-gpui.exe"; Description: "{cm:LaunchProgram,Gentle 
 [UninstallDelete]
 ; The previous exe an in-app update leaves until the next start.
 Type: files; Name: "{app}\gentle-shell-gpui.exe.old"
+Type: files; Name: "{app}\gentle-shell-server.exe.old"
+
+[UninstallRun]
+Filename: "{app}\gentle-shell-server.exe"; Parameters: "stop"; Flags: runhidden; RunOnceId: "StopServer"
 
 [Registry]
 ; Append {app}\bin to the user PATH once; the uninstaller takes it out again.
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\bin"; Check: NeedsAddPath(ExpandConstant('{app}\bin'))
 
 [Code]
+procedure StopServer;
+var
+  Server: string;
+  Code: Integer;
+begin
+  Server := ExpandConstant('{app}\gentle-shell-server.exe');
+  if FileExists(Server) then
+    Exec(Server, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code);
+end;
+
 function PathHasEntry(Path, Entry: string): Boolean;
 begin
   Result := Pos(';' + Uppercase(Entry) + ';', ';' + Uppercase(Path) + ';') > 0;

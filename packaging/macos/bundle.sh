@@ -7,7 +7,9 @@
 #   packaging/macos/bundle.sh aarch64-apple-darwin 0.1.0
 #
 # Set GENTLE_BIN=<path> to bundle an already-built binary instead of running
-# `cargo build --profile dist --target <target-triple>` (the shipping profile).
+# `cargo build --profile dist --target <target-triple>` (the shipping profile),
+# and GENTLE_SERVER_BIN=<path> for the gentle-shell-server it carries (the
+# server this machine's agents run in, so they outlive the app).
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -34,11 +36,20 @@ else
   binary="target/$target/dist/gentle-shell-gpui"
 fi
 [[ -x "$binary" ]] || { echo "missing binary: $binary" >&2; exit 1; }
+if [[ -n "${GENTLE_SERVER_BIN:-}" ]]; then
+  server="$GENTLE_SERVER_BIN"
+else
+  MACOSX_DEPLOYMENT_TARGET="$min_macos" \
+    cargo build --profile dist --locked -p gentle-shell-server --target "$target"
+  server="target/$target/dist/gentle-shell-server"
+fi
+[[ -x "$server" ]] || { echo "missing server: $server" >&2; exit 1; }
 
 app="dist/Gentle Shell.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/gentle-shell-gpui"
+cp "$server" "$app/Contents/MacOS/gentle-shell-server"
 cp packaging/icons/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 sed -e "s/@VERSION@/$version/g" -e "s/@MIN_MACOS@/$min_macos/g" \
   packaging/macos/Info.plist > "$app/Contents/Info.plist"

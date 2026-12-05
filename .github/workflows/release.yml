@@ -126,13 +126,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo --config packaging/windows/cargo-config.toml build --profile dist --locked -p gentle-shell-gpui --target "${{ matrix.target }}"
+          cargo --config packaging/windows/cargo-config.toml build --profile dist --locked -p gentle-shell-gpui -p gentle-shell-server --target "${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = "target/${{ matrix.target }}/dist/gentle-shell-gpui.exe"
+          $server = "target/${{ matrix.target }}/dist/gentle-shell-server.exe"
           & ./packaging/windows/check-runtime.ps1 -Exe $exe
+          & ./packaging/windows/check-runtime.ps1 -Exe $server
           New-Item -ItemType Directory -Force dist | Out-Null
-          # The zip is what the in-app updater downloads.
-          Compress-Archive -Force -Path $exe `
+          # The zip is what the in-app updater downloads: the app and the
+          # server its agents run in, side by side.
+          Compress-Archive -Force -Path $exe, $server `
             -DestinationPath "dist/gentle-shell-gpui-$env:VERSION-windows-x86_64.zip"
           # The installer is what people download (per-user, no admin).
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -142,6 +145,7 @@ jobs:
           }
           & $iscc "/DAppVersion=$env:VERSION" `
             "/DSourceExe=$((Resolve-Path $exe).Path)" `
+            "/DServerExe=$((Resolve-Path $server).Path)" `
             "/DOutputDir=$((Resolve-Path dist).Path)" `
             "/DIconFile=$((Resolve-Path packaging/icons/icon.ico).Path)" `
             packaging/windows/installer.iss
