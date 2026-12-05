@@ -34,7 +34,12 @@ fn listed(cx: &mut VisualTestContext) -> Vec<(String, String)> {
         let machines = get(cx).unwrap().machines();
         machines
             .first()
-            .map(|m| m.sessions.clone())
+            .map(|m| {
+                m.sessions
+                    .iter()
+                    .map(|info| (info.id.clone(), info.title.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     })
 }

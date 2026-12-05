@@ -28,10 +28,10 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
-use pi_rpc::remote::relay::{self as wire, DeviceMessage};
+use pi_rpc::remote::relay::{self as wire, Activity, DeviceMessage, SessionInfo};
 use pi_rpc::remote::{Connection, Stream, plain};
 use pi_rpc::{Incoming, PiProcess, UiAnswer, UiRequest};
 use serde_json::{Value, json};
@@ -215,6 +215,37 @@ struct Session {
     process: Arc<PiProcess>,
     /// The dialogs the agent waits on, oldest first.
     questions: Vec<UiRequest>,
+    /// A run is going: from `agent_start` to `agent_settled`.
+    running: bool,
+    /// Why the agent stopped on its own, failing. The session stays listed
+    /// with it until a client closes it.
+    ended: Option<String>,
+    /// A client closed it, so its agent's exit is no failure.
+    closing: bool,
+    /// What the list last said it was doing, and since when (Unix ms).
+    activity: Activity,
+    since: u64,
+}
+
+impl Session {
+    /// What it is doing now: a failure, then a question, then a run.
+    fn current(&self) -> Activity {
+        if self.ended.is_some() {
+            Activity::Error
+        } else if !self.questions.is_empty() {
+            Activity::Waiting
+        } else if self.running {
+            Activity::Working
+        } else {
+            Activity::Idle
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
 }
 
 struct Client {
@@ -282,12 +313,41 @@ impl State {
     }
 
     fn sessions(&self) -> Value {
-        let list: Vec<Value> = self
+        let list: Vec<SessionInfo> = self
             .sessions
             .iter()
-            .map(|s| json!({"id": s.id, "title": s.title, "cwd": s.cwd.display().to_string()}))
+            .map(|s| SessionInfo {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                cwd: Some(s.cwd.display().to_string()),
+                activity: Some(s.activity),
+                since: Some(s.since),
+                error: s.ended.clone(),
+            })
             .collect();
-        json!({"type": "sessions", "sessions": list})
+        wire::sessions(&list)
+    }
+
+    /// Bring session `id`'s listed activity up to date; whether it changed,
+    /// so the list must be sent again.
+    fn refresh(&mut self, id: &str) -> bool {
+        let Some(session) = self.session(id) else {
+            return false;
+        };
+        let now = session.current();
+        if now == session.activity {
+            return false;
+        }
+        session.activity = now;
+        session.since = now_ms();
+        true
+    }
+
+    /// [`Self::refresh`], then send the list when it changed.
+    fn touched(&mut self, id: &str) {
+        if self.refresh(id) {
+            self.announce();
+        }
     }
 
     /// Send every client the session list, after it changed.
@@ -468,9 +528,16 @@ impl Server {
                 Ok(Some(wire::folder(&id, &path, &entries)))
             }
             DeviceMessage::Close { session } => {
-                let state = self.state.lock().unwrap();
-                let found = state.sessions.iter().find(|s| s.id == session);
-                found.ok_or(NO_SESSION)?.process.shutdown(STOP_GRACE);
+                let mut state = self.state.lock().unwrap();
+                let found = state.session(&session).ok_or(NO_SESSION)?;
+                if found.ended.is_some() {
+                    // Its agent is gone already: closing only unlists it.
+                    state.sessions.retain(|s| s.id != session);
+                    state.announce();
+                } else {
+                    found.closing = true;
+                    found.process.shutdown(STOP_GRACE);
+                }
                 Ok(None)
             }
             DeviceMessage::Attach { session } => self.attach(number, session).map(|()| None),
@@ -510,8 +577,10 @@ impl Server {
                 if !attached {
                     return Err(NOT_ATTACHED.into());
                 }
-                let session = state.session(&session).ok_or(NO_SESSION)?;
-                answer_question(session, &id, answer).map(|()| None)
+                let found = state.session(&session).ok_or(NO_SESSION)?;
+                answer_question(found, &id, answer)?;
+                state.touched(&session);
+                Ok(None)
             }
         }
     }
@@ -567,6 +636,11 @@ impl Server {
                 cwd,
                 process,
                 questions: Vec::new(),
+                running: false,
+                ended: None,
+                closing: false,
+                activity: Activity::Idle,
+                since: now_ms(),
             });
             state.announce();
         }
@@ -582,26 +656,61 @@ impl Server {
     /// Read session `id`'s agent stream until it exits: its dialogs, its
     /// stderr to the log, and its end.
     fn follow(self: &Arc<Self>, id: &str, incoming: &async_channel::Receiver<Incoming>) {
+        let mut exit = None;
         while let Ok(item) = incoming.recv_blocking() {
             match item {
                 Incoming::Ui(request) if request.method.is_dialog() => {
                     if let Some(timeout) = request.timeout {
                         self.expire_later(id, request.id.clone(), timeout);
                     }
-                    if let Some(session) = self.state.lock().unwrap().session(id) {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(session) = state.session(id) {
                         session.questions.push(request);
+                        state.touched(id);
+                    }
+                }
+                Incoming::Event(event) => {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(session) = state.session(id) {
+                        match event["type"].as_str() {
+                            Some("agent_start") => session.running = true,
+                            Some("agent_settled") => {
+                                session.running = false;
+                                // An aborted run ends its dialogs, as the
+                                // taps take it (`PiProcess::tap`).
+                                if event["aborted"] == true {
+                                    session.questions.clear();
+                                }
+                            }
+                            _ => continue,
+                        }
+                        state.touched(id);
                     }
                 }
                 Incoming::Stderr(line) => eprintln!("session {id}: {line}"),
                 Incoming::Exited(code) => {
                     eprintln!("session {id}: agent exited ({code:?})");
+                    exit = Some(code);
                     break;
                 }
-                Incoming::Ui(_) | Incoming::Event(_) => {}
+                Incoming::Ui(_) => {}
             }
         }
         let mut state = self.state.lock().unwrap();
-        state.sessions.retain(|session| session.id != id);
+        let stopping = state.stopping;
+        // Gone already when the server stops.
+        let Some(session) = state.session(id) else {
+            return;
+        };
+        match ended_by(exit, session.closing || stopping) {
+            None => state.sessions.retain(|session| session.id != id),
+            Some(why) => {
+                session.ended = Some(why);
+                session.running = false;
+                session.questions.clear();
+                state.refresh(id);
+            }
+        }
         state.announce();
     }
 
@@ -621,6 +730,7 @@ impl Server {
                 session.questions.retain(|q| q.id != question);
                 if session.questions.len() < open {
                     session.process.expire_ui(&question);
+                    state.touched(&id);
                 }
             }
         });
@@ -630,10 +740,13 @@ impl Server {
     /// requests whose answers make the snapshot, before any record goes.
     fn attach(self: &Arc<Self>, number: u64, session: String) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
-        let process = state
-            .session(&session)
-            .map(|s| s.process.clone())
-            .ok_or(NO_SESSION)?;
+        let process = match state.session(&session) {
+            None => return Err(NO_SESSION.into()),
+            Some(found) => match &found.ended {
+                Some(why) => return Err(format!("that session's agent stopped: {why}")),
+                None => found.process.clone(),
+            },
+        };
         let client = state.client(number).ok_or(NOT_ATTACHED)?;
         if client.attached.iter().any(|a| a.session == session) {
             return Err("this client is already attached to that session".into());
@@ -708,6 +821,17 @@ fn browse(path: &str) -> Result<(String, Vec<wire::FolderEntry>), String> {
     wire::read_folder(path, paths::home().as_deref())
 }
 
+/// Why an agent that stopped failed, or `None` when its end is no failure:
+/// a client closed it, the server is stopping, or it exited with 0.
+fn ended_by(exit: Option<Option<i32>>, asked: bool) -> Option<String> {
+    match exit {
+        _ if asked => None,
+        Some(Some(0)) => None,
+        Some(Some(code)) => Some(format!("the agent exited with code {code}")),
+        Some(None) => Some("the agent was stopped by a signal".into()),
+        None => Some("the agent's output ended".into()),
+    }
+}
 /// Answer `session`'s open question `id`, when `answer` fits it.
 fn answer_question(session: &mut Session, id: &str, answer: UiAnswer) -> Result<(), String> {
     let index = session

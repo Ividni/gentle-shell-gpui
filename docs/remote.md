@@ -121,6 +121,7 @@ sequenceDiagram
 - **Close.** A server stops the agent. A paired app closes the tab in its window, through the same close as its × button, so it asks there first while the agent works.
 - **Ids.** A session id is `<run>-<n>`: the host's start time in hex, then its own number. A tab still following a session from before the host restarted gets "there is no such session" and never picks up a new session that reused the number.
 - **Answers.** A question (confirm, select, input) goes to every client; the first fitting answer wins, from the window or any device, and everyone sees it resolved.
+- **Activity.** A server's list says what each agent does: `working`, `waiting` (a question is open), `idle`, or `error` (it exited failing; the session stays listed with why until it is closed), and since when. The sidebar shows a spinner, an amber dot or a red dot; while the machine is unreachable its sessions read "last seen <time>", never as still working.
 - **Back-pressure.** A client more than 256 records behind is dropped; the others never wait for it.
 
 ### What a machine's connection goes through

@@ -172,10 +172,10 @@ impl Relay {
     }
 
     fn sessions(&self) -> Value {
-        let list: Vec<(String, String)> = self
+        let list: Vec<wire::SessionInfo> = self
             .sessions
             .iter()
-            .map(|session| (session.id.clone(), session.title.clone()))
+            .map(|session| wire::SessionInfo::named(&session.id, &session.title))
             .collect();
         wire::sessions(&list)
     }

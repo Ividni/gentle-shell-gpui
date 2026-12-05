@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
 /// A stand-in for `gentle-shell --mode rpc` (its arguments are ignored): it
-/// answers every command with success, `get_messages` with one message, and
-/// `ask` with a confirm dialog whose id is the command's `tag`.
+/// answers every command with success, `get_messages` with one message,
+/// `ask` with a confirm dialog whose id is the command's `tag`, `run` and
+/// `settle` with a run's start and end, and `crash` by exiting with 3.
 const STAND_IN: &str = r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in *extension_ui_response*) continue ;; esac
@@ -27,6 +28,9 @@ while IFS= read -r line; do
     *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
     *'"type":"get_state"'*) data='{"isStreaming":false}' ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
+    *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
+    *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
+    *'"type":"crash"'*) exit 3 ;;
   esac
   printf '{"type":"response","id":"%s","command":"x","success":true,"data":%s}\n' "$id" "$data"
 done
@@ -397,4 +401,70 @@ fn the_tailnet_listener_lets_in_the_machine_owner_only() {
         greeted.unwrap_err().to_string(),
         "the server refused: user8@example.com is not this machine's owner in Tailscale"
     );
+}
+
+/// The next `sessions` whose first entry is in `state`.
+fn listed_as(connection: &Connection, state: &str) -> Value {
+    loop {
+        let listed = next(connection, "sessions");
+        if listed["sessions"][0]["state"] == state {
+            return listed["sessions"][0].clone();
+        }
+    }
+}
+
+#[test]
+fn the_list_says_what_each_agent_does_and_keeps_one_that_failed() {
+    let scratch = Scratch::new("state");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    client
+        .send(&relay::open("o1", project.to_str().unwrap()))
+        .unwrap();
+    let started = listed_as(&client, "idle");
+    assert!(started["since"].as_u64().is_some());
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    next(&client, "snapshot");
+    let send =
+        |id: &str, command: Value| client.send(&relay::request(&session, id, command)).unwrap();
+
+    send("1", json!({"type": "run"}));
+    let working = listed_as(&client, "working");
+    send("2", json!({"type": "ask", "tag": "q1"}));
+    let waiting = listed_as(&client, "waiting");
+    assert!(waiting["since"].as_u64() >= working["since"].as_u64());
+    // Answered, the run goes on.
+    let answer = relay::answer_to(&session, "q1", &pi_rpc::UiAnswer::Confirmed(true));
+    client.send(&answer).unwrap();
+    listed_as(&client, "working");
+    send("3", json!({"type": "settle"}));
+    listed_as(&client, "idle");
+
+    // An agent that fails stays listed, with why, and can't be attached.
+    send("4", json!({"type": "crash"}));
+    let failed = listed_as(&client, "error");
+    assert_eq!(failed["id"], session.as_str());
+    assert_eq!(failed["error"], "the agent exited with code 3");
+    let second = scratch.client();
+    second.send(&relay::attach(&session)).unwrap();
+    let refused = next(&second, "error");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("that session's agent stopped"),
+        "{refused}"
+    );
+    // Closing it only unlists it.
+    second.send(&relay::close(&session)).unwrap();
+    loop {
+        let listed = next(&second, "sessions");
+        if listed["sessions"].as_array().unwrap().is_empty() {
+            break;
+        }
+    }
 }

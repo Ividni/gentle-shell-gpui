@@ -148,7 +148,7 @@ impl PaletteView {
             let sessions: Vec<_> = machine
                 .sessions
                 .iter()
-                .filter(|(_, title)| named || found(title))
+                .filter(|info| named || found(&info.title))
                 .collect();
             if !named && sessions.is_empty() {
                 continue;
@@ -176,20 +176,26 @@ impl PaletteView {
                 workspace: None,
                 current: false,
             });
-            rows.extend(sessions.into_iter().map(|(id, title)| Row {
-                icon: IconName::MessageSquare,
-                title: title.clone(),
-                meta: String::new(),
-                detail: format!("on {name}"),
-                group: "Machines",
-                action: PaletteAction::OpenRemoteSession(SessionRef {
-                    machine: machine.saved.fingerprint.clone(),
-                    machine_name: name.clone(),
-                    session: id.clone(),
-                    title: title.clone(),
-                }),
-                workspace: None,
-                current: false,
+            rows.extend(sessions.into_iter().map(|info| {
+                Row {
+                    icon: IconName::MessageSquare,
+                    title: info.title.clone(),
+                    // "waiting for you", "working", "last seen 10:42 a.m."…
+                    meta: machine
+                        .status(info)
+                        .map(|status| status.short)
+                        .unwrap_or_default(),
+                    detail: format!("on {name}"),
+                    group: "Machines",
+                    action: PaletteAction::OpenRemoteSession(SessionRef {
+                        machine: machine.saved.fingerprint.clone(),
+                        machine_name: name.clone(),
+                        session: info.id.clone(),
+                        title: info.title.clone(),
+                    }),
+                    workspace: None,
+                    current: false,
+                }
             }));
             if connected && named {
                 rows.push(Row {

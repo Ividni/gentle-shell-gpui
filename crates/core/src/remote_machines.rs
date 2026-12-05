@@ -287,6 +287,104 @@ pub fn parse_name(text: &str) -> Result<String, &'static str> {
     Ok(name.to_string())
 }
 
+/// What a machine's session is doing, as its server lists it
+/// (`pi_rpc::remote::relay::Activity`, which this crate can't see).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Working,
+    Idle,
+    Waiting,
+    Error,
+}
+
+/// How a session's status reads: `tone` picks its color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// A run is going.
+    Working,
+    /// Someone must answer.
+    Waiting,
+    /// The agent stopped, failing.
+    Error,
+    /// Idle, or only known from before the machine became unreachable.
+    Quiet,
+}
+
+/// A session's status: `short` beside its name, `detail` in its tooltip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStatus {
+    pub short: String,
+    pub detail: String,
+    pub tone: Tone,
+}
+
+/// The status of a session its server last listed as `activity` since
+/// `since` (Unix ms), with `error` for a failure. `last_seen` (Unix ms) is
+/// when the machine became unreachable, if it is: what it was doing is
+/// then only the last known, never shown as going on. `now` and the local
+/// `offset_secs` from UTC place the times. `None` for a host that doesn't
+/// say (an app's window).
+pub fn session_status(
+    activity: Option<Activity>,
+    since: Option<u64>,
+    error: Option<&str>,
+    last_seen: Option<u64>,
+    now: u64,
+    offset_secs: i64,
+) -> Option<SessionStatus> {
+    let activity = activity?;
+    let at = |ms: u64| {
+        let (ms, now) = (ms as i64, now as i64);
+        let clock = crate::usage::time::clock(ms, offset_secs);
+        let day = crate::usage::time::local_day(ms, offset_secs);
+        if day == crate::usage::time::local_day(now, offset_secs) {
+            clock
+        } else {
+            format!("{} {clock}", crate::usage::time::day_label(day))
+        }
+    };
+    let failure = || format!("stopped: {}", error.unwrap_or("the agent ended"));
+    if let Some(seen) = last_seen {
+        let was = match activity {
+            Activity::Working => "was working".to_string(),
+            Activity::Waiting => "was waiting for you".to_string(),
+            Activity::Idle => "idle".to_string(),
+            Activity::Error => failure(),
+        };
+        let seen = format!("last seen {}", at(seen));
+        return Some(SessionStatus {
+            short: seen.clone(),
+            detail: format!("{was} · {seen}; the machine is unreachable"),
+            tone: Tone::Quiet,
+        });
+    }
+    let since = since
+        .map(|ms| format!(" since {}", at(ms)))
+        .unwrap_or_default();
+    Some(match activity {
+        Activity::Working => SessionStatus {
+            short: "working".into(),
+            detail: format!("working{since}"),
+            tone: Tone::Working,
+        },
+        Activity::Waiting => SessionStatus {
+            short: "waiting for you".into(),
+            detail: format!("waiting for you{since}"),
+            tone: Tone::Waiting,
+        },
+        Activity::Idle => SessionStatus {
+            short: "idle".into(),
+            detail: format!("idle{since}"),
+            tone: Tone::Quiet,
+        },
+        Activity::Error => SessionStatus {
+            short: "stopped".into(),
+            detail: format!("{}{since}", failure()),
+            tone: Tone::Error,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +532,62 @@ mod tests {
         let ip = ServerAddress::parse("ts://100.64.0.7").unwrap().machine();
         assert_eq!(ip.name, "100.64.0.7");
         assert!(!machine("studio", "studio.local", "SHA256:a").is_server());
+    }
+
+    #[test]
+    fn a_session_status_says_what_it_does_and_never_working_when_unreachable() {
+        // 2023-11-14 22:13:20 UTC; the reader is at UTC-6.
+        let now = 1_700_000_000_000;
+        let offset = -6 * 3600;
+        let ten_min_ago = now - 600_000;
+        let status = |activity, last_seen| {
+            session_status(
+                Some(activity),
+                Some(ten_min_ago),
+                None,
+                last_seen,
+                now,
+                offset,
+            )
+            .unwrap()
+        };
+        let working = status(Activity::Working, None);
+        assert_eq!(
+            (working.short.as_str(), working.tone),
+            ("working", Tone::Working)
+        );
+        assert_eq!(working.detail, "working since 4:03 p.m.");
+        let waiting = status(Activity::Waiting, None);
+        assert_eq!(
+            (waiting.short.as_str(), waiting.tone),
+            ("waiting for you", Tone::Waiting)
+        );
+
+        let error = session_status(
+            Some(Activity::Error),
+            Some(ten_min_ago),
+            Some("the agent exited with code 1"),
+            None,
+            now,
+            offset,
+        )
+        .unwrap();
+        assert_eq!(error.tone, Tone::Error);
+        assert_eq!(
+            error.detail,
+            "stopped: the agent exited with code 1 since 4:03 p.m."
+        );
+
+        // Unreachable: the last known state, quiet, with when it was seen.
+        let gone = status(Activity::Working, Some(now - 60_000));
+        assert_eq!(gone.tone, Tone::Quiet);
+        assert_eq!(gone.short, "last seen 4:12 p.m.");
+        assert!(gone.detail.starts_with("was working · last seen 4:12 p.m."));
+        // Seen on another day: the day too.
+        let yesterday = status(Activity::Idle, Some(now - 86_400_000));
+        assert_eq!(yesterday.short, "last seen Nov 13 4:13 p.m.");
+
+        // A host that doesn't say: nothing.
+        assert_eq!(session_status(None, None, None, None, now, offset), None);
     }
 }

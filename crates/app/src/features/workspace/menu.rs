@@ -381,11 +381,25 @@ impl Workspace {
                         let sessions: Vec<_> = m
                             .sessions
                             .iter()
-                            .map(|(id, title)| crate::features::remote::SessionRef {
-                                machine: m.saved.fingerprint.clone(),
-                                machine_name: m.saved.name.clone(),
-                                session: id.clone(),
-                                title: title.clone(),
+                            .map(|info| {
+                                let at = crate::features::remote::SessionRef {
+                                    machine: m.saved.fingerprint.clone(),
+                                    machine_name: m.saved.name.clone(),
+                                    session: info.id.clone(),
+                                    title: info.title.clone(),
+                                };
+                                // Its title, and what it does unless idle.
+                                let label = match m.status(info) {
+                                    Some(status)
+                                        if status.tone
+                                            != gentle_core::remote_machines::Tone::Quiet
+                                            || m.last_seen.is_some() =>
+                                    {
+                                        format!("{} · {}", info.title, status.short)
+                                    }
+                                    _ => info.title.clone(),
+                                };
+                                (at, label)
                             })
                             .collect();
                         (
@@ -441,7 +455,7 @@ impl Workspace {
                                 });
                             }),
                     );
-                    for at in sessions {
+                    for (at, label) in sessions {
                         let weak = workspace.clone();
                         let checked = shown.as_ref().is_some_and(|(m, s)| {
                             *m == at.machine
@@ -449,7 +463,7 @@ impl Workspace {
                                 && selected.as_deref() == Some(m.as_str())
                         });
                         menu = menu.item(
-                            PopupMenuItem::new(at.title.clone())
+                            PopupMenuItem::new(label)
                                 .icon(Icon::new(IconName::MessageSquare))
                                 .checked(checked)
                                 .on_click(move |_, window, cx| {

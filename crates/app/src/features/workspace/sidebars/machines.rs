@@ -6,10 +6,16 @@
 use super::parts::{INDENT, ROW};
 use super::*;
 use crate::features::remote::{self, MachineState, SavedMachine, SessionRef};
+use gentle_core::remote_machines::{SessionStatus, Tone};
 
 /// A machine as the sidebar lists it: saved, its connection, how many
-/// sessions it has, and the ones a search leaves.
-type Listed = (SavedMachine, MachineState, usize, Vec<(String, String)>);
+/// sessions it has, and the ones a search leaves with their status.
+type Listed = (
+    SavedMachine,
+    MachineState,
+    usize,
+    Vec<(String, String, Option<SessionStatus>)>,
+);
 
 impl Workspace {
     /// The Machines section, while any machine is saved; while searching,
@@ -26,8 +32,8 @@ impl Workspace {
                 let sessions: Vec<_> = machine
                     .sessions
                     .iter()
-                    .filter(|(_, title)| named || found(title))
-                    .cloned()
+                    .filter(|info| named || found(&info.title))
+                    .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
                     .collect();
                 (named || !sessions.is_empty()).then(|| {
                     let total = machine.sessions.len();
@@ -64,14 +70,14 @@ impl Workspace {
             if sessions.is_empty() && connection == MachineState::Connected {
                 guide = guide.child(Self::quiet_row("No sessions yet", INDENT - 14.));
             }
-            for (n, (id, title)) in sessions.into_iter().enumerate() {
+            for (n, (id, title, status)) in sessions.into_iter().enumerate() {
                 let at = SessionRef {
                     machine: saved.fingerprint.clone(),
                     machine_name: saved.name.clone(),
                     session: id,
                     title,
                 };
-                guide = guide.child(self.remote_session_row((ix, n), at, cx));
+                guide = guide.child(self.remote_session_row((ix, n), at, status, cx));
             }
             section = section.child(guide);
         }
@@ -251,12 +257,14 @@ impl Workspace {
     }
 
     /// One of a machine's sessions as a 26 px row: bright while a tab
-    /// follows it. A click shows that tab, or opens one; its × ends the
+    /// follows it, with what its agent does (working, waiting for you,
+    /// stopped). A click shows that tab, or opens one; its × ends the
     /// session on that machine.
     fn remote_session_row(
         &self,
         ix: (usize, usize),
         at: SessionRef,
+        status: Option<SessionStatus>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let pane = self.remote_session_pane(&at.machine, &at.session, cx);
@@ -264,10 +272,33 @@ impl Workspace {
         let shown = pane.is_some()
             && pane == self.focused_pane()
             && self.selected_machine.as_deref() == Some(at.machine.as_str());
+        let what = status
+            .as_ref()
+            .map(|status| format!(" · {}", status.detail))
+            .unwrap_or_default();
         let tip: SharedString = if open {
-            format!("{} · shown in a tab", at.title).into()
+            format!("{}{what} · shown in a tab", at.title).into()
         } else {
-            format!("Open {} as a tab; its agent keeps running there", at.title).into()
+            format!(
+                "{}{what}\nOpen it as a tab; its agent keeps running there",
+                at.title
+            )
+            .into()
+        };
+        // The same slot as a tab's: a spinner while it works, an amber dot
+        // while it waits for you, a red one once it stopped failing.
+        let indicator = match status.as_ref().map(|status| status.tone) {
+            Some(Tone::Working) => super::expanded_agent_status(true, false, cx.reduce_motion()),
+            Some(Tone::Waiting) => super::expanded_agent_status(false, true, cx.reduce_motion()),
+            Some(Tone::Error) => Some(
+                h_flex()
+                    .flex_none()
+                    .size(rems(12. / 16.))
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(rems(6. / 16.)).rounded_full().bg(ui::danger())),
+            ),
+            Some(Tone::Quiet) | None => None,
         };
         let title = at.title.clone();
         let close_tip: SharedString = format!(
@@ -312,6 +343,7 @@ impl Workspace {
                     .text_color(if open { ui::fg() } else { ui::muted() })
                     .child(title),
             )
+            .children(indicator)
             .child(
                 div()
                     .id(SharedString::from(format!(

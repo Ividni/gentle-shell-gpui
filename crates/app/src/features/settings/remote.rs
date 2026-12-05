@@ -488,7 +488,11 @@ impl SettingsView {
             .machines()
             .iter()
             .map(|machine| {
-                let sessions = machine.sessions.clone();
+                let sessions = machine
+                    .sessions
+                    .iter()
+                    .map(|info| (info.id.clone(), info.title.clone(), machine.status(info)))
+                    .collect();
                 let open_error = machine.open_error.clone();
                 (
                     machine.saved.clone(),
@@ -521,12 +525,9 @@ impl SettingsView {
                 v_flex()
                     .child(self.machine_row(ix, saved, connection, cx))
                     .children(self.new_session_row(ix, saved, open_error.as_deref(), cx))
-                    .children(
-                        sessions
-                            .iter()
-                            .enumerate()
-                            .map(|(n, (id, title))| session_row((ix, n), saved, id, title)),
-                    )
+                    .children(sessions.iter().enumerate().map(|(n, (id, title, status))| {
+                        session_row((ix, n), saved, id, title, status.as_ref())
+                    }))
             })
             .collect();
         section
@@ -727,13 +728,23 @@ impl SettingsView {
 type Listed = (
     remote::SavedMachine,
     remote::MachineState,
-    Vec<(String, String)>,
+    Vec<(
+        String,
+        String,
+        Option<gentle_core::remote_machines::SessionStatus>,
+    )>,
     Option<String>,
 );
 
-/// One of a connected machine's sessions: its title, and Open, which never
-/// yields; it opens as a tab of the shown workspace.
-fn session_row(ix: (usize, usize), machine: &remote::SavedMachine, id: &str, title: &str) -> Div {
+/// One of a machine's sessions: its title, what it does, and Open, which
+/// never yields; it opens as a tab of the shown workspace.
+fn session_row(
+    ix: (usize, usize),
+    machine: &remote::SavedMachine,
+    id: &str,
+    title: &str,
+    status: Option<&gentle_core::remote_machines::SessionStatus>,
+) -> Div {
     let at = remote::SessionRef {
         machine: machine.fingerprint.clone(),
         machine_name: machine.name.clone(),
@@ -758,6 +769,21 @@ fn session_row(ix: (usize, usize), machine: &remote::SavedMachine, id: &str, tit
                 .text_color(ui::fg())
                 .child(title.to_string()),
         )
+        .children(status.map(|status| {
+            let detail: SharedString = status.detail.clone().into();
+            div()
+                .id(SharedString::from(format!(
+                    "remote-session-status-{}-{}",
+                    ix.0, ix.1
+                )))
+                .flex_none()
+                .text_xs()
+                .text_color(remote::status_color(status.tone))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(detail.clone()).build(window, cx)
+                })
+                .child(status.short.clone())
+        }))
         .child(
             Button::new(SharedString::from(format!(
                 "remote-open-session-{}-{}",

@@ -38,7 +38,9 @@
 //! The host sends:
 //!
 //! - `{"type":"sessions","sessions":[{"id":"…","title":"…"}]}`: on `list`,
-//!   and whenever a session opens, closes or is renamed.
+//!   and whenever a session opens, closes, is renamed or its activity
+//!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
+//!   `since` (Unix milliseconds the state began) and, for `error`, `error`.
 //! - `{"type":"opened","id":"…","session":"…"}`: the session `open` `id`
 //!   started, listed before this.
 //! - `{"type":"folder","id":"…","path":"…","entries":[{"name":"…","dir":true,"repo":false}]}`:
@@ -324,13 +326,106 @@ fn answer(message: &Value) -> Result<UiAnswer, String> {
     }
 }
 
-/// `sessions`: each session's id and title.
-pub fn sessions(list: &[(String, String)]) -> Value {
-    let list: Vec<Value> = list
-        .iter()
-        .map(|(id, title)| json!({"id": id, "title": title}))
-        .collect();
+/// What a session's agent is doing, as a host reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    /// A run is going.
+    Working,
+    /// Nothing is running and nothing is asked.
+    Idle,
+    /// A question (confirm, select, input) waits for someone.
+    Waiting,
+    /// The agent stopped on its own, with a failure.
+    Error,
+}
+
+impl Activity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Working => "working",
+            Self::Idle => "idle",
+            Self::Waiting => "waiting",
+            Self::Error => "error",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Working, Self::Idle, Self::Waiting, Self::Error]
+            .into_iter()
+            .find(|state| state.as_str() == text)
+    }
+}
+
+/// One entry of `sessions`. A host that doesn't track activity (the app's
+/// window) leaves `cwd`, `activity`, `since` and `error` out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub id: String,
+    pub title: String,
+    pub cwd: Option<String>,
+    pub activity: Option<Activity>,
+    /// Unix milliseconds `activity` began.
+    pub since: Option<u64>,
+    /// Why the agent stopped, for [`Activity::Error`].
+    pub error: Option<String>,
+}
+
+impl SessionInfo {
+    /// A session known only by its id and title.
+    pub fn named(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            cwd: None,
+            activity: None,
+            since: None,
+            error: None,
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut entry = json!({"id": self.id, "title": self.title});
+        if let Some(cwd) = &self.cwd {
+            entry["cwd"] = json!(cwd);
+        }
+        if let Some(activity) = self.activity {
+            entry["state"] = json!(activity.as_str());
+        }
+        if let Some(since) = self.since {
+            entry["since"] = json!(since);
+        }
+        if let Some(error) = &self.error {
+            entry["error"] = json!(error);
+        }
+        entry
+    }
+}
+
+/// `sessions`: each session's id and title, and what a host tracks of it.
+pub fn sessions(list: &[SessionInfo]) -> Value {
+    let list: Vec<Value> = list.iter().map(SessionInfo::to_json).collect();
     json!({"type": "sessions", "sessions": list})
+}
+
+/// A `sessions` message's entries; those without a text id and title are
+/// skipped, and an unknown `state` is read as none.
+pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
+    let text = |entry: &Value, field: &str| entry[field].as_str().map(str::to_string);
+    message["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some(SessionInfo {
+                id: text(entry, "id")?,
+                title: text(entry, "title")?,
+                cwd: text(entry, "cwd"),
+                activity: entry["state"].as_str().and_then(Activity::parse),
+                since: entry["since"].as_u64(),
+                error: text(entry, "error"),
+            })
+        })
+        .collect()
 }
 
 /// `opened`: the session a device's `open` (its `id`) started.
@@ -799,5 +894,27 @@ mod tests {
         }
         let longest = format!(r#"{{"requestId": "{}"}}"#, "x".repeat(64));
         assert!(DeviceMessage::parse(&desktop("7", "1", &longest)).is_ok());
+    }
+
+    #[test]
+    fn session_entries_round_trip_and_unknown_fields_are_dropped() {
+        let list = [
+            SessionInfo::named("a", "web"),
+            SessionInfo {
+                id: "b".into(),
+                title: "api".into(),
+                cwd: Some("/home/me/api".into()),
+                activity: Some(Activity::Error),
+                since: Some(1_700_000_000_000),
+                error: Some("the agent exited with code 1".into()),
+            },
+        ];
+        assert_eq!(parse_sessions(&sessions(&list)), list);
+        let odd = json!({"type": "sessions", "sessions": [
+            {"id": "c", "title": "t", "state": "dreaming", "since": "soon"},
+            {"id": 3, "title": "no text id"},
+            {"title": "no id"},
+        ]});
+        assert_eq!(parse_sessions(&odd), [SessionInfo::named("c", "t")]);
     }
 }

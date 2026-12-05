@@ -76,6 +76,18 @@ pub struct StartAgent(pub std::path::PathBuf);
 #[action(namespace = remote, no_json)]
 pub struct CloseAgent(pub u64);
 
+/// The color a session status of `tone` is drawn in.
+pub fn status_color(tone: gentle_core::remote_machines::Tone) -> gpui_kit::Hsla {
+    use crate::shared::ui;
+    use gentle_core::remote_machines::Tone;
+    match tone {
+        Tone::Working => ui::accent(),
+        Tone::Waiting => ui::warning(),
+        Tone::Error => ui::danger(),
+        Tone::Quiet => ui::faint(),
+    }
+}
+
 /// Why a remote tab's Files, Git, Terminal and Browser show nothing: they
 /// read this computer, and its agent runs on `machine`.
 pub fn conversation_only(machine: &str) -> String {

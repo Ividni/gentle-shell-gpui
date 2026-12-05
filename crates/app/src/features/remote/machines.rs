@@ -27,6 +27,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use pi_rpc::Incoming;
+use pi_rpc::remote::relay::SessionInfo;
 use pi_rpc::remote::{Connection, Identity, PairingLink, RemoteSession};
 use serde_json::{Value, json};
 
@@ -65,8 +66,12 @@ pub enum State {
 pub struct Machine {
     pub saved: Saved,
     pub state: State,
-    /// Its sessions (id, title) as it last listed them, while connected.
-    pub sessions: Vec<(String, String)>,
+    /// Its sessions as it last listed them. They stay while it is
+    /// unreachable, as last seen then.
+    pub sessions: Vec<SessionInfo>,
+    /// When its connection was lost (Unix ms), while it is; `None` while
+    /// connected, or before it ever was.
+    pub last_seen: Option<u64>,
     /// The id of the `open` sent and not answered yet.
     opening: Option<String>,
     /// The `browse` requests sent and not answered yet, by id.
@@ -168,6 +173,27 @@ impl Machines {
 }
 
 impl Machine {
+    /// How its session `info` reads now: what it does, or, while this
+    /// machine is unreachable, what it did when last seen.
+    pub fn status(&self, info: &SessionInfo) -> Option<remote_machines::SessionStatus> {
+        use pi_rpc::remote::relay::Activity as Wire;
+        use remote_machines::Activity;
+        let activity = info.activity.map(|activity| match activity {
+            Wire::Working => Activity::Working,
+            Wire::Idle => Activity::Idle,
+            Wire::Waiting => Activity::Waiting,
+            Wire::Error => Activity::Error,
+        });
+        remote_machines::session_status(
+            activity,
+            info.since,
+            info.error.as_deref(),
+            self.last_seen,
+            crate::features::usage::now_ms().max(0) as u64,
+            crate::features::usage::local_offset_secs(),
+        )
+    }
+
     /// Keep `saved` connected, starting with `connection` when there is one.
     fn follow(
         saved: Saved,
@@ -219,6 +245,7 @@ impl Machine {
             saved,
             state,
             sessions: Vec::new(),
+            last_seen: None,
             opening: None,
             browsing: HashMap::new(),
             open_error: None,
@@ -288,6 +315,7 @@ fn attached(fingerprint: &str, connection: Arc<Connection>, cx: &mut App) {
     }
     machine.connection = Some(connection);
     machine.state = State::Connected;
+    machine.last_seen = None;
     cx.refresh_windows();
 }
 
@@ -320,12 +348,7 @@ fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     }
     match message["type"].as_str() {
         Some("sessions") => {
-            machine.sessions = message["sessions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|s| Some((s["id"].as_str()?.into(), s["title"].as_str()?.into())))
-                .collect();
+            machine.sessions = pi_rpc::remote::relay::parse_sessions(message);
             cx.refresh_windows();
             return;
         }
@@ -335,8 +358,8 @@ fn route(fingerprint: &str, message: &Value, cx: &mut App) {
             let title = machine
                 .sessions
                 .iter()
-                .find(|(id, _)| id == session)
-                .map_or_else(|| session.to_string(), |(_, title)| title.clone());
+                .find(|listed| listed.id == session)
+                .map_or_else(|| session.to_string(), |listed| listed.title.clone());
             let at = SessionRef {
                 machine: machine.saved.fingerprint.clone(),
                 machine_name: machine.saved.name.clone(),
@@ -485,7 +508,14 @@ fn lost(fingerprint: &str, cx: &mut App) {
         return;
     };
     machine.connection = None;
-    machine.sessions.clear();
+    // Its sessions stay, as last seen: from the first loss, not each retry.
+    if machine.last_seen.is_none() && !machine.sessions.is_empty() {
+        machine.last_seen = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64),
+        );
+    }
     // Their answers won't come: the explorers waiting on them say so.
     machine.browsing.clear();
     for follower in machine.followers() {
