@@ -334,7 +334,7 @@ fn handle(number: u64, message: &Value, cx: &mut App) -> bool {
     if relay_mut(cx).and_then(|relay| relay.peer(number)).is_none() {
         return false;
     }
-    let reply = match DeviceMessage::parse(message) {
+    let reply = match DeviceMessage::parse(message, wire::Host::Window) {
         Ok(parsed) => act(number, parsed, cx),
         Err(reason) => Err(reason),
     };
@@ -404,7 +404,12 @@ fn act(number: u64, message: DeviceMessage, cx: &mut App) -> Result<Option<Value
         // A device opens an agent tab in this window, in a folder it may
         // pick by browsing, or closes one: it can already drive any tab
         // here, so this gives it nothing more.
-        DeviceMessage::Open { id, cwd } => {
+        DeviceMessage::Open {
+            id,
+            cwd,
+            launch: None,
+            resume: None,
+        } => {
             let folder = wire::resolve_folder(&cwd, dirs::home_dir().as_deref())?;
             let window = cx
                 .active_window()
@@ -421,6 +426,8 @@ fn act(number: u64, message: DeviceMessage, cx: &mut App) -> Result<Option<Value
                 .map_err(|_| "this machine has no window open".to_string())?;
             Ok(None)
         }
+        DeviceMessage::Open { .. } => Err("this window starts its agents as it chooses".into()),
+        DeviceMessage::Restart { .. } => Err("this window restarts its own agents".into()),
         DeviceMessage::Browse { id, path } => {
             let connection = relay
                 .peer(number)

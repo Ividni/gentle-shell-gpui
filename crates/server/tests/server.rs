@@ -15,13 +15,13 @@ use serde_json::{Value, json};
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
 /// A stand-in for `gentle-shell --mode rpc`: it answers every command with
-/// success, `get_messages` with one message ("hello", or "resumed <file>"
-/// when started with `--session <file>`), `get_state` naming its
-/// conversation file `conversation.jsonl` in its folder, `ask` with a
-/// confirm dialog whose id is the command's `tag`, `run` and `settle` with a
-/// run's start and end, and `crash` by exiting with 3.
+/// success, `get_messages` with one message ("hello", or `$GREETING` when
+/// set, or "resumed <file>" when started with `--session <file>`),
+/// `get_state` naming its conversation file `conversation.jsonl` in its
+/// folder, `ask` with a confirm dialog whose id is the command's `tag`, `run`
+/// and `settle` with a run's start and end, and `crash` by exiting with 3.
 const STAND_IN: &str = r#"#!/bin/sh
-message=hello
+message=${GREETING:-hello}
 prev=
 for arg; do
   [ "$prev" = --session ] && message="resumed $arg"
@@ -403,6 +403,25 @@ fn the_tailnet_listener_lets_in_the_machine_owner_only() {
     assert!(greeted.unwrap().is_some());
     owner.send(&json!({"type": "list"})).unwrap();
     assert_eq!(next(&owner, "sessions")["sessions"], json!([]));
+    // How an agent starts is for this machine's own programs to choose.
+    let launch = relay::Launch {
+        program: "/bin/sh".into(),
+        args: Vec::new(),
+        cwd: "/".into(),
+        env: Vec::new(),
+    };
+    owner
+        .send(&relay::open_with(
+            "o1",
+            scratch.project().to_str().unwrap(),
+            &launch,
+            None,
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&owner, "error")["message"],
+        "only a client on this machine may choose how an agent starts"
+    );
 
     whois(8);
     let (_, greeted) = dial();
@@ -540,4 +559,72 @@ fn a_restarted_server_brings_its_sessions_back_with_their_ids_and_conversations(
         .unwrap();
     let fresh = next(&client, "opened")["session"].clone();
     assert_ne!(fresh, session.as_str());
+}
+
+#[test]
+fn a_local_client_chooses_how_an_agent_starts_and_restarts_it_under_the_same_id() {
+    let scratch = Scratch::new("launch");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let client = scratch.client();
+    let launch = relay::Launch {
+        program: scratch
+            .0
+            .join("gentle-shell")
+            .to_string_lossy()
+            .into_owned(),
+        args: vec!["--mode".into(), "rpc".into()],
+        cwd: project.to_string_lossy().into_owned(),
+        env: vec![("GREETING".into(), "chosen".into())],
+    };
+    client
+        .send(&relay::open_with(
+            "o1",
+            project.to_str().unwrap(),
+            &launch,
+            None,
+        ))
+        .unwrap();
+    let session = next(&client, "opened")["session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.send(&relay::attach(&session)).unwrap();
+    assert_eq!(
+        next(&client, "snapshot")["messages"][0]["content"],
+        "chosen"
+    );
+
+    // A server has no window: Agent UI events reach the agent.
+    let event = json!({"type": "prompt", "message": "/gentle-ui:event {}"});
+    client.send(&relay::request(&session, "e1", event)).unwrap();
+    assert_eq!(next(&client, "response")["record"]["success"], true);
+
+    // Started again, the same way, resuming its conversation: the client is
+    // told, attaches again and gets the new agent.
+    let conversation = project.join("conversation.jsonl");
+    client
+        .send(&relay::restart(
+            &session,
+            project.to_str().unwrap(),
+            None,
+            conversation.to_str(),
+        ))
+        .unwrap();
+    assert_eq!(
+        next(&client, "detached")["reason"],
+        "the session's agent restarted"
+    );
+    client.send(&relay::attach(&session)).unwrap();
+    assert_eq!(
+        next(&client, "snapshot")["messages"][0]["content"],
+        format!("resumed {}", conversation.display())
+    );
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&client, "sessions");
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["sessions"][0]["id"], session.as_str());
+    assert_eq!(listed["sessions"][0]["state"], "idle");
+    // The launch is saved, for a restart of the server.
+    let saved = std::fs::read_to_string(scratch.0.join("state").join("sessions.json")).unwrap();
+    assert!(saved.contains("GREETING"), "{saved}");
 }

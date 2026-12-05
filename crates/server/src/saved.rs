@@ -8,6 +8,7 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
+use pi_rpc::remote::relay::Launch;
 use serde_json::{Value, json};
 
 /// One session to bring back.
@@ -19,6 +20,8 @@ pub struct Saved {
     pub cwd: String,
     /// Its conversation (`get_state`'s `sessionFile`), once it has one.
     pub session_file: Option<String>,
+    /// How its agent was started, when a client on this machine chose.
+    pub launch: Option<Launch>,
 }
 
 impl Saved {
@@ -28,16 +31,23 @@ impl Saved {
             "title": self.title,
             "cwd": self.cwd,
             "sessionFile": self.session_file,
+            "launch": self.launch.as_ref().map(Launch::to_json),
         })
     }
 
     fn from_json(value: &Value) -> Option<Self> {
         let text = |field: &str| value[field].as_str().map(str::to_string);
+        let launch = match value.get("launch").filter(|launch| !launch.is_null()) {
+            None => None,
+            // One that can't be read starts as the server chooses.
+            Some(launch) => Launch::parse(launch).ok(),
+        };
         Some(Self {
             id: text("id").filter(|id| !id.is_empty())?,
             title: text("title")?,
             cwd: text("cwd")?,
             session_file: text("sessionFile"),
+            launch,
         })
     }
 }
@@ -118,12 +128,19 @@ mod tests {
                 title: "web".into(),
                 cwd: "/home/me/web".into(),
                 session_file: Some("/home/me/.pi/s.jsonl".into()),
+                launch: Some(Launch {
+                    program: "/usr/bin/gentle-shell".into(),
+                    args: vec!["--mode".into(), "rpc".into()],
+                    cwd: "/home/me/web".into(),
+                    env: vec![("GENTLE_UI_MODE".into(), "full".into())],
+                }),
             },
             Saved {
                 id: "b2".into(),
                 title: "api".into(),
                 cwd: "/home/me/api".into(),
                 session_file: None,
+                launch: None,
             },
         ];
         write(&path, &list).unwrap();
