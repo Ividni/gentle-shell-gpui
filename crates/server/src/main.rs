@@ -23,6 +23,7 @@ mod bridge;
 mod host;
 mod local;
 mod paths;
+mod saved;
 mod service;
 mod tailnet;
 

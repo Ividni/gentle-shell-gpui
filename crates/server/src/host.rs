@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 
 use crate::local;
 use crate::paths::{self, Paths};
+use crate::saved::{self, Saved};
 use crate::tailnet::{self, Tailscale};
 
 /// How the server listens besides its socket.
@@ -105,6 +106,9 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const NOT_ATTACHED: &str = "this client is not attached to that session";
 const NO_SESSION: &str = "there is no such session";
 
+/// How long an agent has to say which conversation file it writes.
+const FILE_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Serve at the endpoint in `paths`, and on the tailnet when `options` say
 /// so, until a client asks the server to stop.
 pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
@@ -123,8 +127,8 @@ pub fn serve(paths: &Paths, options: &Options) -> Result<()> {
         paths: paths.clone(),
         state: Mutex::default(),
         counter: AtomicU64::new(0),
-        run: wire::run_id(),
     });
+    server.restore();
     if let Some((tailscale, policy, listeners)) = tailnet {
         let tailscale = Arc::new(tailscale);
         for listener in listeners {
@@ -194,11 +198,8 @@ struct Server {
     /// Where it listens, to wake the accept loop when it stops.
     paths: Paths,
     state: Mutex<State>,
-    /// Numbers sessions, clients and attachments.
+    /// Numbers clients and attachments; sessions have saved ids.
     counter: AtomicU64,
-    /// This run's mark, before each session's number: a tab still following
-    /// a session from before a restart never meets a new one with its id.
-    run: String,
 }
 
 #[derive(Default)]
@@ -225,6 +226,11 @@ struct Session {
     /// What the list last said it was doing, and since when (Unix ms).
     activity: Activity,
     since: u64,
+    /// Its conversation file, as `get_state` last said: what a restart
+    /// resumes.
+    session_file: Option<String>,
+    /// Brought back after a restart, and no run since.
+    restored: bool,
 }
 
 impl Session {
@@ -323,6 +329,7 @@ impl State {
                 activity: Some(s.activity),
                 since: Some(s.since),
                 error: s.ended.clone(),
+                restored: s.restored,
             })
             .collect();
         wire::sessions(&list)
@@ -357,11 +364,107 @@ impl State {
             let _ = client.connection.send(&sessions);
         }
     }
+
+    /// Save the sessions to bring back after a restart, at `path`. Not
+    /// while stopping: they are taken out then, and must stay saved.
+    fn persist(&self, path: &std::path::Path) {
+        if self.stopping {
+            return;
+        }
+        let list: Vec<Saved> = self
+            .sessions
+            .iter()
+            .map(|s| Saved {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                cwd: s.cwd.display().to_string(),
+                session_file: s.session_file.clone(),
+            })
+            .collect();
+        if let Err(error) = saved::write(path, &list) {
+            eprintln!("could not save the sessions: {error:#}");
+        }
+    }
 }
 
 impl Server {
     fn next(&self) -> u64 {
         self.counter.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Where the sessions to bring back after a restart are saved.
+    fn saved_path(&self) -> PathBuf {
+        self.paths.dir.join("sessions.json")
+    }
+
+    /// Start again the sessions saved by a previous run, with their ids and
+    /// conversations. One whose folder is gone, or whose agent can't start,
+    /// is dropped, and the log says why.
+    fn restore(self: &Arc<Self>) {
+        let saved = match saved::read(&self.saved_path()) {
+            Ok(saved) => saved,
+            Err(error) => {
+                eprintln!("no sessions restored: {error:#}");
+                return;
+            }
+        };
+        for entry in saved {
+            let cwd = PathBuf::from(&entry.cwd);
+            // A conversation file that is gone starts the agent afresh.
+            let resume = entry
+                .session_file
+                .filter(|file| std::path::Path::new(file).is_file());
+            let started = if cwd.is_dir() {
+                self.start(entry.id.clone(), entry.title, cwd, resume, true)
+            } else {
+                Err(format!("its folder {} is gone", entry.cwd))
+            };
+            match started {
+                Ok(()) => eprintln!("session {}: restored", entry.id),
+                Err(why) => eprintln!("session {}: not restored: {why}", entry.id),
+            }
+        }
+        self.state.lock().unwrap().persist(&self.saved_path());
+    }
+
+    /// Ask session `id`'s agent for its conversation file, on a thread of
+    /// its own, and save it when it changed.
+    fn remember_file_later(self: &Arc<Self>, id: &str) {
+        let server = Arc::downgrade(self);
+        let id = id.to_string();
+        let _ = std::thread::Builder::new()
+            .name("session-file".into())
+            .spawn(move || {
+                if let Some(server) = server.upgrade() {
+                    server.remember_file(&id);
+                }
+            });
+    }
+
+    /// [`Self::remember_file_later`], waiting for the answer here.
+    fn remember_file(&self, id: &str) {
+        let process = {
+            let mut state = self.state.lock().unwrap();
+            let Some(session) = state.session(id) else {
+                return;
+            };
+            session.process.clone()
+        };
+        let file = match process.request_blocking(json!({"type": "get_state"}), FILE_DEADLINE) {
+            Ok(response) => response.data["sessionFile"].as_str().map(str::to_string),
+            Err(error) => {
+                eprintln!("session {id}: could not read its conversation file: {error:#}");
+                return;
+            }
+        };
+        let mut state = self.state.lock().unwrap();
+        let Some(session) = state.session(id) else {
+            return;
+        };
+        if file.is_some() && session.session_file != file {
+            session.session_file = file;
+            state.persist(&self.saved_path());
+        }
     }
 
     fn stopping(&self) -> bool {
@@ -458,8 +561,16 @@ impl Server {
     }
 
     /// Stop every session and the server: clients are told, the agents
-    /// asked to exit, and the listener woken so it returns.
+    /// asked to exit, and the listener woken so it returns. The sessions
+    /// stay saved, with their latest conversation files, for the next run.
     fn stop(&self) {
+        let ids: Vec<String> = {
+            let state = self.state.lock().unwrap();
+            state.sessions.iter().map(|s| s.id.clone()).collect()
+        };
+        for id in &ids {
+            self.remember_file(id);
+        }
         let (sessions, clients) = {
             let mut state = self.state.lock().unwrap();
             state.stopping = true;
@@ -533,6 +644,7 @@ impl Server {
                 if found.ended.is_some() {
                     // Its agent is gone already: closing only unlists it.
                     state.sessions.retain(|s| s.id != session);
+                    state.persist(&self.saved_path());
                     state.announce();
                 } else {
                     found.closing = true;
@@ -613,17 +725,36 @@ impl Server {
         Ok(None)
     }
 
-    /// Start an agent in `cwd` (`~` is this account's home) and list it.
+    /// Start an agent in `cwd` (`~` is this account's home), list it and
+    /// save it.
     fn open(self: &Arc<Self>, cwd: &str) -> Result<String, String> {
         let cwd = folder(cwd)?;
-        let spec = pi_rpc::resolve_backend(&cwd).map_err(|err| format!("{err:#}"))?;
-        let (process, incoming) = PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))?;
-        let id = format!("{}-{}", self.run, self.next());
         let title = cwd
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| cwd.display().to_string());
+        let id = saved::new_id();
         eprintln!("session {id}: started in {}", cwd.display());
+        self.start(id.clone(), title, cwd, None, false)?;
+        Ok(id)
+    }
+
+    /// Start session `id`'s agent in `cwd`, resuming the conversation in
+    /// `resume`, then list and save it and follow its agent.
+    fn start(
+        self: &Arc<Self>,
+        id: String,
+        title: String,
+        cwd: PathBuf,
+        resume: Option<String>,
+        restored: bool,
+    ) -> Result<(), String> {
+        let mut spec = pi_rpc::resolve_backend(&cwd).map_err(|err| format!("{err:#}"))?;
+        if let Some(file) = &resume {
+            spec.args.push("--session".into());
+            spec.args.push(file.clone());
+        }
+        let (process, incoming) = PiProcess::spawn(&spec).map_err(|err| format!("{err:#}"))?;
         {
             let mut state = self.state.lock().unwrap();
             if state.stopping {
@@ -641,7 +772,10 @@ impl Server {
                 closing: false,
                 activity: Activity::Idle,
                 since: now_ms(),
+                session_file: resume,
+                restored,
             });
+            state.persist(&self.saved_path());
             state.announce();
         }
         let server = self.clone();
@@ -650,7 +784,8 @@ impl Server {
             .name(format!("session-{id}"))
             .spawn(move || server.follow(&session, &incoming))
             .map_err(|err| err.to_string())?;
-        Ok(id)
+        self.remember_file_later(&id);
+        Ok(())
     }
 
     /// Read session `id`'s agent stream until it exits: its dialogs, its
@@ -673,7 +808,13 @@ impl Server {
                     let mut state = self.state.lock().unwrap();
                     if let Some(session) = state.session(id) {
                         match event["type"].as_str() {
-                            Some("agent_start") => session.running = true,
+                            Some("agent_start") => {
+                                session.running = true;
+                                // It runs again: no longer just restored.
+                                // The list goes out below, as it starts
+                                // working.
+                                session.restored = false;
+                            }
                             Some("agent_settled") => {
                                 session.running = false;
                                 // An aborted run ends its dialogs, as the
@@ -681,6 +822,9 @@ impl Server {
                                 if event["aborted"] == true {
                                     session.questions.clear();
                                 }
+                                // A run may have started its conversation
+                                // file, or another one (`/new`, `/resume`).
+                                self.remember_file_later(id);
                             }
                             _ => continue,
                         }
@@ -703,7 +847,10 @@ impl Server {
             return;
         };
         match ended_by(exit, session.closing || stopping) {
-            None => state.sessions.retain(|session| session.id != id),
+            None => {
+                state.sessions.retain(|session| session.id != id);
+                state.persist(&self.saved_path());
+            }
             Some(why) => {
                 session.ended = Some(why);
                 session.running = false;

@@ -266,6 +266,29 @@ impl PiProcess {
         }
     }
 
+    /// [`Self::request`] for a thread that may wait: its response, or an
+    /// error once `deadline` passes without one (the response, if it comes
+    /// later, is dropped).
+    pub fn request_blocking(&self, command: Value, deadline: Duration) -> Result<Response> {
+        let rx = self.send(command)?;
+        let (tx, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(rx.recv_blocking());
+        });
+        let response = waited
+            .recv_timeout(deadline)
+            .map_err(|_| anyhow!("gentle-shell did not answer within {deadline:?}"))?
+            .map_err(|_| anyhow!("gentle-shell exited before answering"))?;
+        if response.success {
+            Ok(response)
+        } else {
+            Err(anyhow!(
+                "{}",
+                response.error.unwrap_or_else(|| "command failed".into())
+            ))
+        }
+    }
+
     /// Give `command` a fresh `id`, which it returns.
     fn stamp(&self, command: &mut Value) -> Result<String> {
         let id = format!("gs-{}", self.next_id.fetch_add(1, Ordering::Relaxed));

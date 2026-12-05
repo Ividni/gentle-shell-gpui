@@ -188,6 +188,7 @@ impl Machine {
             activity,
             info.since,
             info.error.as_deref(),
+            info.restored,
             self.last_seen,
             crate::features::usage::now_ms().max(0) as u64,
             crate::features::usage::local_offset_secs(),

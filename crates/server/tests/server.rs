@@ -14,19 +14,28 @@ use serde_json::{Value, json};
 
 const SERVER: &str = env!("CARGO_BIN_EXE_gentle-shell-server");
 
-/// A stand-in for `gentle-shell --mode rpc` (its arguments are ignored): it
-/// answers every command with success, `get_messages` with one message,
-/// `ask` with a confirm dialog whose id is the command's `tag`, `run` and
-/// `settle` with a run's start and end, and `crash` by exiting with 3.
+/// A stand-in for `gentle-shell --mode rpc`: it answers every command with
+/// success, `get_messages` with one message ("hello", or "resumed <file>"
+/// when started with `--session <file>`), `get_state` naming its
+/// conversation file `conversation.jsonl` in its folder, `ask` with a
+/// confirm dialog whose id is the command's `tag`, `run` and `settle` with a
+/// run's start and end, and `crash` by exiting with 3.
 const STAND_IN: &str = r#"#!/bin/sh
+message=hello
+prev=
+for arg; do
+  [ "$prev" = --session ] && message="resumed $arg"
+  prev=$arg
+done
+touch conversation.jsonl
 while IFS= read -r line; do
   case "$line" in *extension_ui_response*) continue ;; esac
   id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
   tag=$(printf '%s' "$line" | sed -n 's/.*"tag":"\([^"]*\)".*/\1/p')
   data='{}'
   case "$line" in
-    *'"type":"get_messages"'*) data='{"messages":[{"role":"user","content":"hello"}]}' ;;
-    *'"type":"get_state"'*) data='{"isStreaming":false}' ;;
+    *'"type":"get_messages"'*) data="{\"messages\":[{\"role\":\"user\",\"content\":\"$message\"}]}" ;;
+    *'"type":"get_state"'*) data="{\"isStreaming\":false,\"sessionFile\":\"$PWD/conversation.jsonl\"}" ;;
     *'"type":"ask"'*) printf '{"type":"extension_ui_request","id":"%s","method":"confirm","title":"Go?","message":"Sure?"}\n' "$tag" ;;
     *'"type":"run"'*) printf '{"type":"agent_start"}\n' ;;
     *'"type":"settle"'*) printf '{"type":"agent_settled","aborted":false}\n' ;;
@@ -467,4 +476,68 @@ fn the_list_says_what_each_agent_does_and_keeps_one_that_failed() {
             break;
         }
     }
+}
+
+#[test]
+fn a_restarted_server_brings_its_sessions_back_with_their_ids_and_conversations() {
+    let scratch = Scratch::new("restore");
+    let project = std::fs::canonicalize(scratch.project().join("project")).unwrap();
+    let gone = scratch.project().join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    let client = scratch.client();
+    let open = |id: &str, folder: &Path| {
+        client
+            .send(&relay::open(id, folder.to_str().unwrap()))
+            .unwrap();
+        next(&client, "opened")["session"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let session = open("o1", &project);
+    open("o2", &gone);
+    assert_eq!(session.len(), 16, "{session}");
+    // Its conversation file is saved once the agent names it.
+    let saved = scratch.0.join("state").join("sessions.json");
+    let conversation = project.join("conversation.jsonl");
+    for _ in 0..200 {
+        let text = std::fs::read_to_string(&saved).unwrap_or_default();
+        if text.matches("conversation.jsonl").count() == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(scratch.command("stop").output().unwrap().status.success());
+    drop(client);
+    std::fs::remove_dir_all(&gone).unwrap();
+
+    // Started again: the same id, its conversation resumed, said to be
+    // restored until it runs; the one whose folder is gone is dropped.
+    let client = scratch.client();
+    client.send(&json!({"type": "list"})).unwrap();
+    let listed = next(&client, "sessions");
+    let entries = listed["sessions"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "{listed}");
+    assert_eq!(entries[0]["id"], session.as_str());
+    assert_eq!(entries[0]["title"], "project");
+    assert_eq!(entries[0]["restored"], true);
+    client.send(&relay::attach(&session)).unwrap();
+    let snapshot = next(&client, "snapshot");
+    assert_eq!(
+        snapshot["messages"][0]["content"],
+        format!("resumed {}", conversation.display())
+    );
+    client
+        .send(&relay::request(&session, "1", json!({"type": "run"})))
+        .unwrap();
+    let working = listed_as(&client, "working");
+    assert_eq!(working.get("restored"), None);
+
+    // A new session never gets an id used before.
+    client
+        .send(&relay::open("o3", project.to_str().unwrap()))
+        .unwrap();
+    let fresh = next(&client, "opened")["session"].clone();
+    assert_ne!(fresh, session.as_str());
 }

@@ -38,9 +38,9 @@
 //! The host sends:
 //!
 //! - `{"type":"sessions","sessions":[{"id":"…","title":"…"}]}`: on `list`,
-//!   and whenever a session opens, closes, is renamed or its activity
 //!   changes. A server's entries also carry `cwd`, `state` ([`Activity`]),
-//!   `since` (Unix milliseconds the state began) and, for `error`, `error`.
+//!   `since` (Unix milliseconds the state began), for `error`, `error`, and
+//!   `restored` while a session it brought back after a restart hasn't run.
 //! - `{"type":"opened","id":"…","session":"…"}`: the session `open` `id`
 //!   started, listed before this.
 //! - `{"type":"folder","id":"…","path":"…","entries":[{"name":"…","dir":true,"repo":false}]}`:
@@ -368,6 +368,9 @@ pub struct SessionInfo {
     pub since: Option<u64>,
     /// Why the agent stopped, for [`Activity::Error`].
     pub error: Option<String>,
+    /// The server brought it back after a restart and it hasn't run since:
+    /// its conversation is there, what was running then was interrupted.
+    pub restored: bool,
 }
 
 impl SessionInfo {
@@ -380,6 +383,7 @@ impl SessionInfo {
             activity: None,
             since: None,
             error: None,
+            restored: false,
         }
     }
 
@@ -396,6 +400,9 @@ impl SessionInfo {
         }
         if let Some(error) = &self.error {
             entry["error"] = json!(error);
+        }
+        if self.restored {
+            entry["restored"] = json!(true);
         }
         entry
     }
@@ -423,6 +430,7 @@ pub fn parse_sessions(message: &Value) -> Vec<SessionInfo> {
                 activity: entry["state"].as_str().and_then(Activity::parse),
                 since: entry["since"].as_u64(),
                 error: text(entry, "error"),
+                restored: entry["restored"] == true,
             })
         })
         .collect()
@@ -907,6 +915,7 @@ mod tests {
                 activity: Some(Activity::Error),
                 since: Some(1_700_000_000_000),
                 error: Some("the agent exited with code 1".into()),
+                restored: true,
             },
         ];
         assert_eq!(parse_sessions(&sessions(&list)), list);

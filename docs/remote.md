@@ -119,7 +119,8 @@ sequenceDiagram
 
 - **Open.** A server starts an agent in the folder. A paired app opens an agent tab in its window, in the workspace for that folder.
 - **Close.** A server stops the agent. A paired app closes the tab in its window, through the same close as its × button, so it asks there first while the agent works.
-- **Ids.** A session id is `<run>-<n>`: the host's start time in hex, then its own number. A tab still following a session from before the host restarted gets "there is no such session" and never picks up a new session that reused the number.
+- **Ids.** A server's session id is 64 random bits in hex and survives restarts; a paired app's is `<run>-<n>` (its start time in hex, then its own number). Neither is reused, so a tab still following a session that is gone gets "there is no such session" and never picks up another session.
+- **Restarts.** A server saves its sessions (folder, title, conversation file) and starts them again when it starts: same id, the conversation resumed, marked "restored" until the agent runs again. What was running at the restart, and its open questions, are lost; tabs following the session reattach to it.
 - **Answers.** A question (confirm, select, input) goes to every client; the first fitting answer wins, from the window or any device, and everyone sees it resolved.
 - **Activity.** A server's list says what each agent does: `working`, `waiting` (a question is open), `idle`, or `error` (it exited failing; the session stays listed with why until it is closed), and since when. The sidebar shows a spinner, an amber dot or a red dot; while the machine is unreachable its sessions read "last seen <time>", never as still working.
 - **Back-pressure.** A client more than 256 records behind is dropped; the others never wait for it.
@@ -193,7 +194,7 @@ Windows: `irm https://raw.githubusercontent.com/Gentleman-Programming/gentle-she
 
 Then in the app: Configuration → Remote access → Machines → **Server address** → `ssh://user@host` or `tailscale://host` → **Add server**.
 
-After updating the server (or a paired app) to a version with new messages, restart it there: `gentle-shell-server install` restarts the service. Sessions running in the old one stop.
+After updating the server (or a paired app) to a version with new messages, restart it there: `gentle-shell-server install` restarts the service. A server brings its sessions back with their conversations; what was running in them at that moment is interrupted. A paired app's sessions stop.
 
 ## Security in one table
 

@@ -319,15 +319,17 @@ pub struct SessionStatus {
 }
 
 /// The status of a session its server last listed as `activity` since
-/// `since` (Unix ms), with `error` for a failure. `last_seen` (Unix ms) is
-/// when the machine became unreachable, if it is: what it was doing is
-/// then only the last known, never shown as going on. `now` and the local
-/// `offset_secs` from UTC place the times. `None` for a host that doesn't
-/// say (an app's window).
+/// `since` (Unix ms), with `error` for a failure, and `restored` when the
+/// server brought it back after a restart and it hasn't run since.
+/// `last_seen` (Unix ms) is when the machine became unreachable, if it is:
+/// what it was doing is then only the last known, never shown as going on.
+/// `now` and the local `offset_secs` from UTC place the times. `None` for a
+/// host that doesn't say (an app's window).
 pub fn session_status(
     activity: Option<Activity>,
     since: Option<u64>,
     error: Option<&str>,
+    restored: bool,
     last_seen: Option<u64>,
     now: u64,
     offset_secs: i64,
@@ -371,6 +373,13 @@ pub fn session_status(
             short: "waiting for you".into(),
             detail: format!("waiting for you{since}"),
             tone: Tone::Waiting,
+        },
+        Activity::Idle if restored => SessionStatus {
+            short: "restored".into(),
+            detail: format!(
+                "restored after a restart{since}: the conversation is back; what was running then was interrupted"
+            ),
+            tone: Tone::Quiet,
         },
         Activity::Idle => SessionStatus {
             short: "idle".into(),
@@ -545,6 +554,7 @@ mod tests {
                 Some(activity),
                 Some(ten_min_ago),
                 None,
+                false,
                 last_seen,
                 now,
                 offset,
@@ -567,6 +577,7 @@ mod tests {
             Some(Activity::Error),
             Some(ten_min_ago),
             Some("the agent exited with code 1"),
+            false,
             None,
             now,
             offset,
@@ -587,7 +598,30 @@ mod tests {
         let yesterday = status(Activity::Idle, Some(now - 86_400_000));
         assert_eq!(yesterday.short, "last seen Nov 13 4:13 p.m.");
 
+        // Brought back after a restart: said so until it runs.
+        let restored = session_status(
+            Some(Activity::Idle),
+            Some(ten_min_ago),
+            None,
+            true,
+            None,
+            now,
+            offset,
+        )
+        .unwrap();
+        assert_eq!(
+            (restored.short.as_str(), restored.tone),
+            ("restored", Tone::Quiet)
+        );
+        assert_eq!(
+            restored.detail,
+            "restored after a restart since 4:03 p.m.: the conversation is back; what was running then was interrupted"
+        );
+
         // A host that doesn't say: nothing.
-        assert_eq!(session_status(None, None, None, None, now, offset), None);
+        assert_eq!(
+            session_status(None, None, None, false, None, now, offset),
+            None
+        );
     }
 }
