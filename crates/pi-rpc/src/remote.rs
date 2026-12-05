@@ -39,6 +39,7 @@ mod connection;
 mod devices;
 mod host;
 mod identity;
+pub mod local;
 mod pairing;
 pub mod plain;
 pub mod relay;

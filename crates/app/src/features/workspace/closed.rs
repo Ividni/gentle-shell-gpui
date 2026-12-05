@@ -402,6 +402,7 @@ mod tests {
                 path,
                 session: None,
                 title: None,
+                served: None,
             }),
             pinned: false,
             focused: 0,
@@ -625,6 +626,7 @@ mod tests {
                 cwd: root.clone(),
                 path: None,
                 session: None,
+                served: None,
                 title: None,
             };
             ws.closed.push(Closed {
@@ -747,6 +749,7 @@ mod tests {
             kind,
             cwd: cwd.to_path_buf(),
             path: None,
+            served: None,
             session: None,
             title: None,
         }

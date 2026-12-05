@@ -613,8 +613,11 @@ impl Workspace {
                 // Started once its tab is shown (see `start_shown`).
                 let id = self.new_agent_pane(saved.cwd.clone(), None, resume, false, window, cx);
                 if let Some(session) = self.panes.get(&id).and_then(|p| p.session.clone()) {
-                    let title = saved.title.clone();
-                    session.update(cx, |s, _| s.set_restored_title(title));
+                    let (title, served) = (saved.title.clone(), saved.served.clone());
+                    session.update(cx, |s, _| {
+                        s.set_restored_title(title);
+                        s.follow_served(served);
+                    });
                 }
                 if let Some(pane) = self.panes.get_mut(&id) {
                     pane.sync_chrome(cx);
@@ -1187,7 +1190,7 @@ impl Workspace {
     /// is working or waiting on you.
     pub(super) fn close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let unsaved = self.unsaved_titles([pane], cx);
-        let busy = self.busy_titles([pane]);
+        let busy = self.busy_titles([pane], cx);
         if unsaved.is_empty() && busy.is_empty() {
             self.close_pane_now(pane, window, cx);
         } else {
@@ -1212,12 +1215,22 @@ impl Workspace {
     }
 
     /// Titles of the agents among `panes` in the middle of something:
-    /// running a turn or waiting on a dialog. Closing one stops it.
-    pub(super) fn busy_titles(&self, panes: impl IntoIterator<Item = PaneId>) -> Vec<SharedString> {
+    /// running a turn or waiting on a dialog. Closing one stops it; one in
+    /// this machine's server goes on there, so it isn't asked about.
+    pub(super) fn busy_titles(
+        &self,
+        panes: impl IntoIterator<Item = PaneId>,
+        cx: &App,
+    ) -> Vec<SharedString> {
         panes
             .into_iter()
             .filter_map(|id| self.panes.get(&id))
             .filter(|p| p.running || p.needs_you)
+            .filter(|p| {
+                p.session
+                    .as_ref()
+                    .is_none_or(|session| session.read(cx).served().is_none())
+            })
             .map(|p| p.title.clone())
             .collect()
     }
@@ -1362,7 +1375,7 @@ impl Workspace {
         }
         let leaves = tab.leaves();
         let unsaved = self.unsaved_titles(leaves.clone(), cx);
-        let busy = self.busy_titles(leaves);
+        let busy = self.busy_titles(leaves, cx);
         if unsaved.is_empty() && busy.is_empty() {
             self.close_tab_now_in_space(space, index, window, cx);
         } else {
@@ -1581,6 +1594,7 @@ mod tests {
                     path: None,
                     session: None,
                     title: None,
+                    served: None,
                 }),
                 pinned: false,
                 focused: 0,
@@ -1761,6 +1775,7 @@ mod tests {
             cwd: root.join("shop.worktrees").join("restore-me"),
             path: None,
             session: Some(conversation),
+            served: None,
             title: None,
         };
         let space = Space::new("shop".into(), root.clone());

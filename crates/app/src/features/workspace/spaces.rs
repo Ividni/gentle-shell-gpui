@@ -844,6 +844,7 @@ mod tests {
             path: None,
             session: None,
             title: None,
+            served: None,
         };
         let tab = |id, layout: PaneTree<SavedPane>, focused| Tab {
             id,

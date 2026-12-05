@@ -682,13 +682,13 @@ impl SettingsView {
                     .flex_1()
                     .min_w_0()
                     .child(name)
-                    .child(div().truncate().text_xs().text_color(ui::faint()).child(
-                        match (saved.ssh(), saved.tailnet()) {
-                            (Some(ssh), _) => ssh.to_url(),
-                            (_, Some(tailnet)) => tailnet.to_url(),
-                            _ => format!("{}:{}", saved.host, saved.port),
-                        },
-                    ))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(ui::faint())
+                            .child(saved.address()),
+                    )
                     .children(
                         reason
                             .map(|why| div().text_xs().text_color(ui::muted()).child(why.clone())),
@@ -699,26 +699,29 @@ impl SettingsView {
                     .flex_none()
                     .gap_1()
                     .child(ui::chip(label, color))
-                    .child(
-                        Button::new(("remote-rename-machine", ix))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Pencil))
-                            .tooltip("Rename")
-                            .on_click(rename),
-                    )
-                    .child(
-                        Button::new(("remote-remove-machine", ix))
-                            .ghost()
-                            .xsmall()
-                            .icon(Icon::new(IconName::Trash))
-                            .tooltip(if saved.is_server() {
-                                "Remove: forget this machine here; its server keeps running"
-                            } else {
-                                "Remove: forget this machine here; pair again to add it back"
-                            })
-                            .on_click(move |_, _, cx| remote::remove_machine(&fingerprint, cx)),
-                    ),
+                    // This machine is always there, under its own name.
+                    .when(!saved.is_this_machine(), |row| {
+                        row.child(
+                            Button::new(("remote-rename-machine", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Pencil))
+                                .tooltip("Rename")
+                                .on_click(rename),
+                        )
+                        .child(
+                            Button::new(("remote-remove-machine", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Trash))
+                                .tooltip(if saved.is_server() {
+                                    "Remove: forget this machine here; its server keeps running"
+                                } else {
+                                    "Remove: forget this machine here; pair again to add it back"
+                                })
+                                .on_click(move |_, _, cx| remote::remove_machine(&fingerprint, cx)),
+                        )
+                    }),
             )
     }
 }

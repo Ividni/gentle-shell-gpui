@@ -37,7 +37,7 @@ impl Scratch {
 
     fn start(&self, cx: &mut TestAppContext) {
         let (store, dir) = (self.settings(), self.0.join("remote"));
-        cx.update(|cx| load(Some(store), Some(dir), cx));
+        cx.update(|cx| load(Some(store), Some(dir), false, cx));
     }
 }
 

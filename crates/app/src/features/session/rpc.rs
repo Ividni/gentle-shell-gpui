@@ -82,6 +82,12 @@ impl SessionView {
         self.link()?.process().cloned()
     }
 
+    /// Whether this computer's own agent is up for the tab: in a process of
+    /// its own or in this machine's server, not another machine's.
+    pub(crate) fn local_backend_up(&self) -> bool {
+        self.remote.is_none() && self.link().is_some()
+    }
+
     /// What the tab talks to, once its backend is up.
     pub(super) fn link(&self) -> Option<Link> {
         match &self.backend.status {

@@ -189,6 +189,12 @@ pub struct SessionView {
     remote: Option<crate::features::remote::SessionRef>,
     /// The connection to that machine was lost and the tab waits for it.
     reconnecting: bool,
+    /// The session of this machine's server the tab's agent runs in, once
+    /// it does: a restart starts it again there, under the same id.
+    served: Option<String>,
+    /// The next start only follows `served` again (it already runs there),
+    /// instead of starting it again.
+    attach_served: bool,
     composer: Entity<TextareaState>,
     /// The composer has the keyboard: its border takes the accent.
     composer_focused: bool,
@@ -459,6 +465,8 @@ impl SessionView {
             web_shown: false,
             remote: None,
             reconnecting: false,
+            served: None,
+            attach_served: false,
             composer,
             composer_focused: false,
             composer_pulse: None,
@@ -549,6 +557,32 @@ impl SessionView {
         let mut this = Self::new(cwd, None, window, cx, false);
         this.remote = Some(at);
         this
+    }
+
+    /// A local tab for the session `id` already running in this machine's
+    /// server, in `cwd`: it follows that agent when first shown.
+    pub fn new_served(
+        cwd: PathBuf,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self::new(cwd, None, window, cx, false);
+        this.served = Some(id);
+        this.attach_served = true;
+        this
+    }
+
+    /// The session of this machine's server the tab's agent runs in.
+    pub fn served(&self) -> Option<&str> {
+        self.served.as_deref()
+    }
+
+    /// Follow the server session `served` when it still runs there, on the
+    /// first start of a tab restored from the saved workspace.
+    pub fn follow_served(&mut self, served: Option<String>) {
+        self.attach_served = served.is_some();
+        self.served = served;
     }
 
     /// Whether the tab follows another machine's session.

@@ -1318,6 +1318,7 @@ mod tests {
             path: None,
             session: None,
             title: None,
+            served: None,
         };
         let space = Space::new("A".into(), root.clone());
         with_workspace(cx, vec![space], 0, move |ws, window, cx| {

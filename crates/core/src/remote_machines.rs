@@ -48,6 +48,22 @@ impl Machine {
         }
     }
 
+    /// This machine, reached through its own server: never saved, always
+    /// first in the list.
+    pub fn this_machine() -> Self {
+        Self {
+            name: "This machine".into(),
+            host: String::new(),
+            port: 0,
+            fingerprint: THIS_MACHINE.into(),
+        }
+    }
+
+    /// Whether it is this machine.
+    pub fn is_this_machine(&self) -> bool {
+        self.fingerprint == THIS_MACHINE
+    }
+
     /// Its SSH address, when it is reached over SSH.
     pub fn ssh(&self) -> Option<SshAddress> {
         self.fingerprint
@@ -65,11 +81,27 @@ impl Machine {
     }
 
     /// Whether it is a headless server (`gentle-shell-server`), reached
-    /// over SSH or the tailnet, where sessions can be started from here.
+    /// over SSH or the tailnet, or this machine's own, where sessions can be
+    /// started from here.
     pub fn is_server(&self) -> bool {
-        self.ssh().is_some() || self.tailnet().is_some()
+        self.is_this_machine() || self.ssh().is_some() || self.tailnet().is_some()
+    }
+
+    /// Where it is reached, as shown under its name.
+    pub fn address(&self) -> String {
+        if self.is_this_machine() {
+            return "its own gentle-shell-server".into();
+        }
+        match (self.ssh(), self.tailnet()) {
+            (Some(ssh), _) => ssh.to_url(),
+            (_, Some(tailnet)) => tailnet.to_url(),
+            _ => format!("{}:{}", self.host, self.port),
+        }
     }
 }
+
+/// This machine's key in the machine list ([`Machine::this_machine`]).
+pub const THIS_MACHINE: &str = "local://this-machine";
 
 /// What the person types to add a server: an SSH or a tailnet address.
 #[derive(Debug, Clone, PartialEq, Eq)]

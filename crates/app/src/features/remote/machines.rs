@@ -72,10 +72,16 @@ pub struct Machine {
     /// When its connection was lost (Unix ms), while it is; `None` while
     /// connected, or before it ever was.
     pub last_seen: Option<u64>,
+    /// It listed its sessions since it connected: a tab can tell whether
+    /// the session it had is still there.
+    listed: bool,
     /// The id of the `open` sent and not answered yet.
     opening: Option<String>,
     /// The `browse` requests sent and not answered yet, by id.
     browsing: HashMap<String, async_channel::Sender<Browsed>>,
+    /// The `open` requests a local tab sent and not answered yet, by id:
+    /// the session started, or why not.
+    starting: HashMap<String, async_channel::Sender<Result<String, String>>>,
     /// Why the last session it was asked to start didn't.
     pub open_error: Option<String>,
     connection: Option<Arc<Connection>>,
@@ -114,8 +120,9 @@ pub(super) struct Machines {
 }
 
 impl Machines {
-    /// Read the saved machines and start connecting to each.
-    pub(super) fn load(dir: Option<PathBuf>, cx: &mut App) -> Self {
+    /// Read the saved machines and start connecting to each, after this
+    /// machine when `this_machine` (its own server; not in tests).
+    pub(super) fn load(dir: Option<PathBuf>, this_machine: bool, cx: &mut App) -> Self {
         let mut machines = Self {
             dir,
             list: Vec::new(),
@@ -137,17 +144,29 @@ impl Machines {
                 Vec::new()
             }
         };
-        if saved.is_empty() {
-            return machines;
-        }
-        match machines.identity() {
-            Ok(identity) => {
-                machines.list = saved
-                    .into_iter()
-                    .map(|saved| Machine::follow(saved, identity.clone(), None, cx))
-                    .collect();
+        let identity = if saved.is_empty() {
+            None
+        } else {
+            match machines.identity() {
+                Ok(identity) => Some(identity),
+                Err(error) => {
+                    machines.error = Some(error);
+                    None
+                }
             }
-            Err(error) => machines.error = Some(error),
+        };
+        // This machine first, always: its server runs the local tabs.
+        if this_machine {
+            machines
+                .list
+                .push(Machine::follow(Saved::this_machine(), None, None, cx));
+        }
+        if let Some(identity) = identity {
+            machines.list.extend(
+                saved
+                    .into_iter()
+                    .map(|saved| Machine::follow(saved, Some(identity.clone()), None, cx)),
+            );
         }
         machines
     }
@@ -196,9 +215,10 @@ impl Machine {
     }
 
     /// Keep `saved` connected, starting with `connection` when there is one.
+    /// `identity` is this computer's key, for a paired host.
     fn follow(
         saved: Saved,
-        identity: Identity,
+        identity: Option<Identity>,
         connection: Option<Connection>,
         cx: &mut App,
     ) -> Self {
@@ -215,7 +235,7 @@ impl Machine {
                     Some(connection) => Ok(connection),
                     None => {
                         let (target, identity) = (target.clone(), identity.clone());
-                        on_own_thread(move || reach(&target, &identity)).await
+                        on_own_thread(move || reach(&target, identity.as_ref())).await
                     }
                 };
                 let state = match connected {
@@ -247,8 +267,10 @@ impl Machine {
             state,
             sessions: Vec::new(),
             last_seen: None,
+            listed: false,
             opening: None,
             browsing: HashMap::new(),
+            starting: HashMap::new(),
             open_error: None,
             connection: None,
             followers: Vec::new(),
@@ -326,6 +348,24 @@ fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     let Some(machine) = machine(fingerprint, cx) else {
         return;
     };
+    // A local tab's session started, or why not.
+    if matches!(message["type"].as_str(), Some("opened" | "error"))
+        && let Some(id) = message["id"].as_str()
+        && let Some(answer) = machine.starting.remove(id)
+    {
+        let started = match message["type"].as_str() {
+            Some("opened") => message["session"]
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "the server's answer named no session".to_string()),
+            _ => Err(message["message"]
+                .as_str()
+                .unwrap_or("the server refused")
+                .to_string()),
+        };
+        let _ = answer.try_send(started);
+        return;
+    }
     // A folder explorer's answer, or why there is none.
     if matches!(message["type"].as_str(), Some("folder" | "error"))
         && let Some(id) = message["id"].as_str()
@@ -350,6 +390,7 @@ fn route(fingerprint: &str, message: &Value, cx: &mut App) {
     match message["type"].as_str() {
         Some("sessions") => {
             machine.sessions = pi_rpc::remote::relay::parse_sessions(message);
+            machine.listed = true;
             cx.refresh_windows();
             return;
         }
@@ -509,6 +550,7 @@ fn lost(fingerprint: &str, cx: &mut App) {
         return;
     };
     machine.connection = None;
+    machine.listed = false;
     // Its sessions stay, as last seen: from the first loss, not each retry.
     if machine.last_seen.is_none() && !machine.sessions.is_empty() {
         machine.last_seen = Some(
@@ -519,10 +561,79 @@ fn lost(fingerprint: &str, cx: &mut App) {
     }
     // Their answers won't come: the explorers waiting on them say so.
     machine.browsing.clear();
+    machine.starting.clear();
     for follower in machine.followers() {
         follower.lost();
     }
     cx.refresh_windows();
+}
+
+/// How this machine's server stands; `None` when the app doesn't reach it
+/// (tests). Connecting until it listed its sessions.
+pub fn this_machine(cx: &App) -> Option<State> {
+    let machine = cx
+        .try_global::<Remote>()?
+        .machines
+        .list
+        .iter()
+        .find(|machine| machine.saved.is_this_machine())?;
+    Some(match &machine.state {
+        State::Connected if !machine.listed => State::Connecting,
+        state => state.clone(),
+    })
+}
+
+/// Run a local tab's agent in this machine's server, started by `launch`
+/// in `cwd`, resuming `resume`: the session `served` again when the server
+/// still has it (just followed when `attach`, else restarted), else a new
+/// one. The receiver gets the session's id, or why not.
+pub fn start_here(
+    served: Option<&str>,
+    attach: bool,
+    cwd: &str,
+    launch: &pi_rpc::remote::relay::Launch,
+    resume: Option<&str>,
+    cx: &mut App,
+) -> Result<async_channel::Receiver<Result<String, String>>, String> {
+    if !cx.has_global::<Remote>() {
+        return Err(GONE.into());
+    }
+    let machines = &mut cx.global_mut::<Remote>().machines;
+    machines.opens += 1;
+    let id = format!("here-{}", machines.opens);
+    let machine = machines
+        .list
+        .iter_mut()
+        .find(|machine| machine.saved.is_this_machine())
+        .ok_or(GONE)?;
+    let connection = machine
+        .connection
+        .clone()
+        .ok_or("this machine's server isn't connected")?;
+    let (answer, answered) = async_channel::bounded(1);
+    let listed = served.filter(|served| machine.sessions.iter().any(|s| s.id == *served));
+    let sent = match listed {
+        Some(session) if attach => {
+            let _ = answer.try_send(Ok(session.to_string()));
+            Ok(())
+        }
+        Some(session) => {
+            // Its error, if any, reaches the tab following it.
+            let _ = answer.try_send(Ok(session.to_string()));
+            connection.send(&pi_rpc::remote::relay::restart(
+                session,
+                cwd,
+                Some(launch),
+                resume,
+            ))
+        }
+        None => {
+            machine.starting.insert(id.clone(), answer);
+            connection.send(&pi_rpc::remote::relay::open_with(&id, cwd, launch, resume))
+        }
+    };
+    sent.map_err(|err| format!("{err:#}"))?;
+    Ok(answered)
 }
 
 /// Follow `at` in a tab: what its host sends for it comes on the receiver.
@@ -546,13 +657,18 @@ pub fn follow(
 }
 
 /// Connect to `target` the way it was added: over SSH, over the tailnet,
-/// or as a paired host with its pinned key.
-fn reach(target: &Saved, identity: &Identity) -> anyhow::Result<Connection> {
-    if let Some(ssh) = target.ssh() {
+/// as a paired host with its pinned key, or, for this machine, through the
+/// server program the app ships with.
+fn reach(target: &Saved, identity: Option<&Identity>) -> anyhow::Result<Connection> {
+    if target.is_this_machine() {
+        let (program, env) = super::this_machine_server()?;
+        pi_rpc::remote::local::connect(&program, &env, env!("CARGO_PKG_VERSION"))
+    } else if let Some(ssh) = target.ssh() {
         pi_rpc::remote::ssh::connect(&ssh.destination, ssh.port)
     } else if let Some(tailnet) = target.tailnet() {
         pi_rpc::remote::tailnet::connect(&tailnet.host, tailnet.port)
     } else {
+        let identity = identity.ok_or_else(|| anyhow::anyhow!(NO_DIR))?;
         pi_rpc::remote::connect(&target.host, target.port, &target.fingerprint, identity)
     }
 }
@@ -699,7 +815,7 @@ pub fn add_server(address: &str, cx: &mut App) {
     let reaching = cx.spawn(async move |cx| {
         let reached = {
             let (new, identity) = (new.clone(), identity.clone());
-            on_own_thread(move || reach(&new, &identity)).await
+            on_own_thread(move || reach(&new, Some(&identity))).await
         };
         cx.update(|cx| added(new, identity, reached, cx));
     });
@@ -741,7 +857,7 @@ fn added(new: Saved, identity: Identity, reached: anyhow::Result<Connection>, cx
     machines.added = Some(format!("Added {}.", saved.name));
     machines.adds += 1;
     let fingerprint = saved.fingerprint.clone();
-    let mut machine = Machine::follow(saved, identity, Some(connection), cx);
+    let mut machine = Machine::follow(saved, Some(identity), Some(connection), cx);
     let list = &mut cx.global_mut::<Remote>().machines.list;
     match list
         .iter_mut()
@@ -758,7 +874,7 @@ fn added(new: Saved, identity: Identity, reached: anyhow::Result<Connection>, cx
 
 /// Forget the machine whose key is `fingerprint`: its connection closes.
 pub fn remove(fingerprint: &str, cx: &mut App) {
-    if !cx.has_global::<Remote>() {
+    if !cx.has_global::<Remote>() || fingerprint == remote_machines::THIS_MACHINE {
         return;
     }
     let machines = &mut cx.global_mut::<Remote>().machines;
@@ -786,7 +902,7 @@ pub fn remove(fingerprint: &str, cx: &mut App) {
 /// can't be one. A save that fails is kept in the list's error.
 pub fn rename(fingerprint: &str, name: &str, cx: &mut App) -> Result<(), &'static str> {
     let name = remote_machines::parse_name(name)?;
-    if !cx.has_global::<Remote>() {
+    if !cx.has_global::<Remote>() || fingerprint == remote_machines::THIS_MACHINE {
         return Ok(());
     }
     let machines = &mut cx.global_mut::<Remote>().machines;

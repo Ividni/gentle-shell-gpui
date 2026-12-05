@@ -1019,6 +1019,9 @@ impl SessionView {
                     (Some(at), BackendStatus::Ready(_)) if self.reconnecting => {
                         format!("Reconnecting to {}…", at.machine_name).into()
                     }
+                    (None, BackendStatus::Ready(_)) if self.reconnecting => {
+                        "Reconnecting to this machine's gentle-shell-server…".into()
+                    }
                     (_, BackendStatus::Ready(_)) => return None,
                     _ if self.backend.after_setup => "Waiting for setup to finish…".into(),
                     _ => "Starting gentle-shell…".into(),

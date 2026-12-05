@@ -84,16 +84,24 @@ impl Workspace {
         Some(section)
     }
 
-    /// The pane of the tab following `machine`'s session `session`, if one does.
+    /// The pane of the tab following `machine`'s session `session`, if one
+    /// does: for this machine, the local tab whose agent runs in it.
     pub(in super::super) fn remote_session_pane(
         &self,
         machine: &str,
         session: &str,
         cx: &App,
     ) -> Option<PaneId> {
+        let here = machine == gentle_core::remote_machines::THIS_MACHINE;
         self.panes.iter().find_map(|(id, pane)| {
-            let at = pane.session.as_ref()?.read(cx).remote_session()?;
-            (at.machine == machine && at.session == session).then_some(*id)
+            let view = pane.session.as_ref()?.read(cx);
+            let found = if here {
+                view.served() == Some(session)
+            } else {
+                view.remote_session()
+                    .is_some_and(|at| at.machine == machine && at.session == session)
+            };
+            found.then_some(*id)
         })
     }
 
@@ -109,11 +117,7 @@ impl Workspace {
         sessions: usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let address = match (saved.ssh(), saved.tailnet()) {
-            (Some(ssh), _) => ssh.to_url(),
-            (_, Some(tailnet)) => tailnet.to_url(),
-            _ => format!("{}:{}", saved.host, saved.port),
-        };
+        let address = saved.address();
         let (status, why) = match connection {
             MachineState::Connecting => ("Connecting", None),
             MachineState::Connected => ("Connected", None),

@@ -456,8 +456,18 @@ impl SessionView {
         // The backend chosen when the tab first started: a restart resumes
         // its conversation there, wherever new tabs go now.
         let runs_on = self.runs_on.clone();
+        // Through this machine's server when the app reaches one, so the
+        // agent outlives the app; else in a process of the tab's own.
+        let here = crate::features::remote::this_machine(cx).is_some();
+        let served = self.served.clone();
+        let attach = std::mem::take(&mut self.attach_served);
+        let title = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cwd.display().to_string());
+        let folder = cwd.to_string_lossy().into_owned();
         self._io = cx.spawn_in(window, async move |this, cx| {
-            let spawned = cx
+            let built = cx
                 .background_executor()
                 .spawn(async move {
                     let runs_on =
@@ -468,57 +478,19 @@ impl SessionView {
                         .map(|file| (crate::features::canvas::AGENT_ENV.to_string(), file))
                         .into_iter()
                         .collect();
-                    let mut spec =
-                        crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
+                    let spec = crate::features::backend::launch_spec(&runs_on, &cwd, &env, &files)?;
                     let resolved = std::time::Instant::now();
-                    if let Some(path) = &resume {
-                        // A conversation listed from this computer's view of the
-                        // backend's home reads there as the backend's path.
+                    // A conversation listed from this computer's view of the
+                    // backend's home reads there as the backend's path.
+                    let resume = resume.map(|path| {
                         let path = path.to_string_lossy();
-                        spec.args.push("--session".into());
-                        spec.args
-                            .push(runs_on.path(&path).unwrap_or_else(|| path.into_owned()));
-                    }
-                    let (process, rx) = PiProcess::spawn(&spec)?;
-                    let steps = (resolved, std::time::Instant::now());
-                    anyhow::Ok((process, rx, spec, runs_on, steps))
+                        runs_on.path(&path).unwrap_or_else(|| path.into_owned())
+                    });
+                    anyhow::Ok((spec, runs_on, resume, resolved))
                 })
                 .await;
-            let (rx, probe) = match spawned {
-                Ok((process, rx, spec, runs_on, (resolved, spawned_at))) => {
-                    // The version is only shown: asked while the backend
-                    // boots, not before (`--version` is a cold Node start).
-                    let probe = {
-                        let runs_on = runs_on.clone();
-                        cx.background_executor().spawn(async move {
-                            crate::features::backend::shell_version(&runs_on, &spec)
-                        })
-                    };
-                    let ok = this.update(cx, |this, cx| {
-                        this.backend.status = BackendStatus::Ready(Link::Local(process));
-                        this.backend.startup.spawned(resolved, spawned_at);
-                        this.runs_on = Some(runs_on);
-                        this.genui_mode = genui_mode;
-                        this.sync_genui_mode(cx);
-                        if let Some(path) = launched {
-                            this.session_file = Some(path);
-                        }
-                        this.refresh_state(cx);
-                        // Kept until the switch lands, so the window saves this
-                        // path rather than the blank session it replaces.
-                        if let Some(path) = this.backend.pending_session.clone() {
-                            this.open_session(path, cx);
-                        }
-                        if let Some(prompt) = this.backend.pending_prompt.take() {
-                            this.run_text(prompt, cx);
-                        }
-                        cx.notify();
-                    });
-                    if ok.is_err() {
-                        return;
-                    }
-                    (rx, probe)
-                }
+            let (mut spec, runs_on, resume, resolved) = match built {
+                Ok(built) => built,
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
                         this.backend.status = BackendStatus::Failed(format!("{error:#}"));
@@ -527,6 +499,106 @@ impl SessionView {
                     return;
                 }
             };
+            let mut in_server = None;
+            if here && this_machine_up(&this, cx).await {
+                let launch = pi_rpc::remote::relay::Launch::from_spec(&spec);
+                let asked = this.update(cx, |_, cx| {
+                    crate::features::remote::start_here(
+                        served.as_deref(),
+                        attach,
+                        &folder,
+                        &launch,
+                        resume.as_deref(),
+                        cx,
+                    )
+                });
+                let started = match asked {
+                    Err(_) => return,
+                    Ok(Err(why)) => Err(why),
+                    Ok(Ok(answer)) => answer
+                        .recv()
+                        .await
+                        .unwrap_or_else(|_| Err("its connection closed".into())),
+                };
+                match started {
+                    Ok(id) => in_server = Some(id),
+                    Err(why) => eprintln!("this tab's agent runs in the app: the server: {why}"),
+                }
+            }
+            let started = match in_server {
+                Some(id) => {
+                    let followed = this.update(cx, |this, cx| {
+                        this.served = Some(id.clone());
+                        crate::features::remote::follow(
+                            &crate::features::remote::SessionRef {
+                                machine: gentle_core::remote_machines::THIS_MACHINE.into(),
+                                machine_name: "This machine".into(),
+                                session: id,
+                                title,
+                            },
+                            cx,
+                        )
+                    });
+                    match followed {
+                        Err(_) => return,
+                        Ok(followed) => followed
+                            .map(|(session, rx)| (Link::Remote(session), rx))
+                            .map_err(anyhow::Error::msg),
+                    }
+                }
+                None => {
+                    if let Some(path) = &resume {
+                        spec.args.push("--session".into());
+                        spec.args.push(path.clone());
+                    }
+                    let spec = spec.clone();
+                    cx.background_executor()
+                        .spawn(async move { PiProcess::spawn(&spec) })
+                        .await
+                        .map(|(process, rx)| (Link::Local(process), rx))
+                }
+            };
+            let (link, rx) = match started {
+                Ok(started) => started,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.backend.status = BackendStatus::Failed(format!("{error:#}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let spawned_at = std::time::Instant::now();
+            // The version is only shown: asked while the backend boots, not
+            // before (`--version` is a cold Node start).
+            let probe = {
+                let runs_on = runs_on.clone();
+                cx.background_executor()
+                    .spawn(async move { crate::features::backend::shell_version(&runs_on, &spec) })
+            };
+            let ok = this.update(cx, |this, cx| {
+                this.backend.status = BackendStatus::Ready(link);
+                this.backend.startup.spawned(resolved, spawned_at);
+                this.runs_on = Some(runs_on);
+                this.genui_mode = genui_mode;
+                this.sync_genui_mode(cx);
+                if let Some(path) = launched {
+                    this.session_file = Some(path);
+                }
+                this.refresh_state(cx);
+                // Kept until the switch lands, so the window saves this
+                // path rather than the blank session it replaces.
+                if let Some(path) = this.backend.pending_session.clone() {
+                    this.open_session(path, cx);
+                }
+                if let Some(prompt) = this.backend.pending_prompt.take() {
+                    this.run_text(prompt, cx);
+                }
+                cx.notify();
+            });
+            if ok.is_err() {
+                return;
+            }
             // Owned by this task: a tab closed or restarted first never
             // gets the old backend's version.
             let version = {
@@ -692,6 +764,30 @@ impl SessionView {
         });
     }
 }
+
+/// Wait while this machine's server is still being reached (the app just
+/// started): whether it is, within [`THIS_MACHINE_WAIT`].
+async fn this_machine_up(this: &WeakEntity<SessionView>, cx: &mut AsyncWindowContext) -> bool {
+    let deadline = std::time::Instant::now() + THIS_MACHINE_WAIT;
+    loop {
+        let state = this.update(cx, |_, cx| crate::features::remote::this_machine(cx));
+        match state {
+            Ok(Some(crate::features::remote::MachineState::Connected)) => return true,
+            Ok(Some(crate::features::remote::MachineState::Connecting))
+                if std::time::Instant::now() < deadline =>
+            {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// How long a tab waits for this machine's server before its agent runs in
+/// the app instead.
+const THIS_MACHINE_WAIT: Duration = Duration::from_secs(15);
 
 /// Apply what the backend sends to the tab `this`, in order, until it stops
 /// or the tab is gone.

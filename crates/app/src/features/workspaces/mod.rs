@@ -37,6 +37,10 @@ pub struct SavedPane {
     /// shown on its tab until the pane is built again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// The session of this machine's server an agent pane ran in: the
+    /// pane follows it again when it still runs there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

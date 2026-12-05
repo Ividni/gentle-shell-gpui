@@ -2,6 +2,8 @@
 //! when it would interrupt work ([`Running`]): agents at work or waiting
 //! for an answer, subagents, background jobs, commands running in
 //! terminals, unsaved files. Otherwise the app quits at once, as before.
+//! An agent running in this machine's server keeps running without the
+//! app, so it isn't counted.
 
 use crate::features::terminal::TerminalView;
 use gentle_core::quit::Running;
@@ -36,7 +38,8 @@ impl Workspace {
                 self.canvas_view(*id)
                     .and_then(|canvas| canvas.read(cx).agent_session())
             });
-            if let Some(agent) = agent {
+            // One in this machine's server goes on without the app.
+            if let Some(agent) = agent.filter(|agent| agent.read(cx).served().is_none()) {
                 let agent = agent.read(cx);
                 if agent.needs_you() {
                     running.agents_waiting += 1;

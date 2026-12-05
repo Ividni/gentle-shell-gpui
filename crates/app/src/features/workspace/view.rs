@@ -1281,6 +1281,7 @@ pub(super) mod tests {
                             path: None,
                             session: None,
                             title: None,
+                            served: None,
                         }),
                         pinned: false,
                         focused: 0,

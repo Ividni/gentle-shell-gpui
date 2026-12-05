@@ -506,10 +506,13 @@ fn attach(number: u64, session: String, cx: &mut App) -> Result<(), String> {
         .find(|s| s.id == session)
         .and_then(|s| s.view.upgrade())
         .ok_or(NO_SESSION)?;
-    let process = view
-        .read(cx)
-        .process()
-        .ok_or("that session's agent is not running")?;
+    let view = view.read(cx);
+    let process = view.process().ok_or(if view.served().is_some() {
+        "that session's agent runs in this machine's gentle-shell-server: add the machine \
+         by its SSH or tailnet address to reach it"
+    } else {
+        "that session's agent is not running"
+    })?;
     let (sink, records) = async_channel::bounded(DEVICE_BACKLOG);
     process.tap(sink);
     let asked = (|| {
